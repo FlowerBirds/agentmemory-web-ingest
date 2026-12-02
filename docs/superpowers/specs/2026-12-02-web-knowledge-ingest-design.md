@@ -86,7 +86,7 @@ service produces raw page data rather than distilled memories.
 | D14 | The store is the authoritative subscription list; the configuration file only imports into it | The subscription list must be editable at runtime and must survive a restart without being overwritten. If the configuration file were the definition of the list, a feed deleted through the page would come back on the next start, and there would be no way to remove a subscription. Making the store authoritative and the configuration an import source lets the page own the list while the configuration still works as a way to add feeds declaratively. |
 | D15 | Deleting a subscription tombstones the row instead of deleting it | Without a tombstone, a subscription deleted through the page would be re-imported at the next start, because the configuration still lists it. The tombstone is what makes a deletion durable. It is not a graveyard — removed rows are excluded from every query and have no undelete UI, because re-adding a feed from the page is the same operation. |
 | D16 | Deleting a subscription keeps the articles it produced | Re-adding a feed must not re-ingest articles already in the store. Supersession on re-ingest depends on the slug being reused from the `articles` table, so deleting those rows alongside the subscription would produce a second set of memories for content already ingested. Nothing is deleted from agentmemory either — removing ingested knowledge remains an operator action against agentmemory directly. |
-| D17 | The web page requires a token; there is no unauthenticated mode | The page is not a viewer — it writes memories and edits the subscription list, so a request to it is an action on the operator's knowledge base. Loopback binding is not enough protection on its own: a container that publishes the port makes the page reachable, and a tunnel or port-forward is exactly the kind of thing added without revisiting the threat model. Requiring a token makes the exposure deliberate rather than accidental. |
+| D17 | The web page requires a token; there is no unauthenticated mode | The page is not a viewer — it writes memories and edits the subscription list, so a request to it is an action on the operator's knowledge base. The token, not the bind address, is what keeps the page from being exposed: a container that publishes the port, or a tunnel or port-forward added without anyone revisiting the threat model, is exactly the case the token has to cover. Requiring one makes the exposure deliberate rather than accidental. |
 | D18 | The web token is generated and stored with mode 0600 when not supplied | A token long enough to be unguessable is not something an operator should have to invent, and "always authenticated" must not degrade into "always authenticated with a token you made up". Generating one keeps the rule without adding a step that produces a weak token. The file is the operator's to read, and it lives in the state directory alongside the store. |
 
 ## Architecture
@@ -151,11 +151,13 @@ correctness boundary, and it must be testable without a network.
 agentmemory-web-ingest/
 ├── pyproject.toml
 ├── README.md
+├── Dockerfile
+├── .dockerignore
 ├── src/
 │   └── agentmemory_web_ingest/
 │       ├── __init__.py
 │       ├── __main__.py        # python -m agentmemory_web_ingest
-│       ├── cli.py             # argparse entry point: run, ingest, status
+│       ├── cli.py             # argparse entry point: run, ingest, web, feeds, ...
 │       ├── config.py          # env + TOML parsing, merge, validation
 │       ├── feedreader.py
 │       ├── fetcher.py
@@ -196,6 +198,7 @@ dependencies:** `pytest`, `pytest-asyncio`, `respx` (HTTP mocking).
 | `feeds remove <url>` | Remove a subscription |
 | `status` | Print the store's contents: feeds, articles ingested, failures |
 | `config` | Print the resolved configuration with secrets redacted, and where each value came from |
+| `healthcheck` | Check that agentmemory is reachable and the credentials work; exit non-zero if not |
 
 `ingest` is the manual path for "a URL I found by hand". `run` is the scheduled path for
 feeds. `web` serves the same manual path as a page, plus the subscription management
@@ -205,6 +208,13 @@ secret, a volume mount for the state — and an operator needs to see what the p
 actually resolved without reading every source. It prints each setting's value and its
 origin (`environment`, `file: /etc/.../config.toml`, or `default`), with secret values
 replaced by a placeholder.
+
+`healthcheck` is the container's health probe. It performs the agentmemory
+authentication handshake and exits zero if the daemon is reachable and the
+credentials are accepted, non-zero otherwise. It checks the dependency the service
+cannot work without, rather than the web page — in `run` mode no web server is
+listening, and a probe that required one would report the container unhealthy
+while it was doing its actual job.
 
 The `feeds` subcommands and the page's subscription list are two front ends over the
 same store operations. The CLI is the scriptable path — it is what a provisioning
@@ -702,17 +712,27 @@ secret, no stack trace, no internal path.
 
 ### Where it binds
 
-The server binds to `127.0.0.1` and nothing else. There is no option to bind to
-`0.0.0.0`, because the service holds a write credential for the memory store and
-accepts URLs that it will fetch on the operator's behalf. Exposing that on a network
-is a mistake the configuration should not make possible.
+The bind address is configurable (`WEB_INGEST_WEB_HOST`), and the port is
+configurable (`WEB_INGEST_WEB_PORT`, default `8787`).
 
-Access is therefore limited to the machine the service runs on. Remote access is the
-operator's decision to make explicitly — through an SSH tunnel, or by proxying the
-port — rather than something the service offers.
+The default is `127.0.0.1`, so a service running on a developer machine is reachable
+only from that machine. The container image sets `WEB_INGEST_WEB_HOST=0.0.0.0`,
+because inside a container `127.0.0.1` is the container itself — a loopback-bound
+service is unreachable from the host however the port is mapped — and a published
+port is the only way to reach it.
 
-The port is configurable (`WEB_INGEST_WEB_PORT`, default `8787`) because a fixed
-default port is a collision waiting to happen on a developer machine.
+The reason the page is not exposed accidentally is the **token**, not the address:
+the token is always required, the session cookie is `HttpOnly` and
+`SameSite=Strict`, and every endpoint requires a session. The address is a second
+line of defence, not the only one. Binding to all interfaces is therefore safe
+**because** the token exists, not in spite of it.
+
+A deployment that wants the page confined to the host leaves the default alone and
+publishes no port; a deployment that publishes one is relying on the token, which
+is the intended design.
+
+The port is configurable because a fixed default port is a collision waiting to
+happen on a developer machine.
 
 ### The URL check
 
@@ -777,9 +797,14 @@ distinct URLs, because a manual ingestion writes nothing to the store — the on
 shared resource a manual ingestion touches does not exist. The writes to agentmemory
 are serialised by agentmemory's own per-process lock.
 
-The web server runs alongside the scheduler in the same process, started by `web`
-when `run` is given the `--with-web` flag, or as its own process. Either way it shares
-the service's configuration and its agentmemory client.
+The web server runs alongside the scheduler in the same process when `run` is given
+the `--with-web` flag, or as its own process when `web` is invoked directly. Either
+way it shares the service's configuration and its agentmemory client.
+
+Running both in one process is the usual deployment: one container, one
+configuration, one place to look when something is wrong. The separate-process form
+exists for the case where the page should be reachable without the scheduler
+running.
 
 ## Interaction with agentmemory
 
@@ -898,10 +923,10 @@ configuration file is not a place a secret may live — see "Secrets".
 **The web page must not become a proxy for the host's network.** The service fetches
 URLs on request, and it runs on a host that can reach the agentmemory daemon. A
 web page that fetched arbitrary URLs would let a request reach the daemon, the cloud
-metadata endpoint, or any internal service. The page binds to loopback only, and
-manually submitted URLs are checked against private and loopback ranges before any
-connection is made — and again after resolution, so a hostname or a redirect cannot
-reach an address the guard rejected. See "The URL check".
+metadata endpoint, or any internal service. Manually submitted URLs are checked
+against private and loopback ranges before any connection is made — and again after
+resolution, so a hostname or a redirect cannot reach an address the guard rejected.
+See "The URL check".
 
 **The web page requires a token.** The page writes memories and edits the
 subscription list, so access to it is access to the operator's knowledge base. Loopback
@@ -915,6 +940,96 @@ The token is the page's only access control. There are no accounts and no per-us
 permissions, so the trust model is "whoever holds the token is the operator" — the
 same model the CLI already has, and the same one the shell's own access control
 provides. The page does not pretend to offer finer control than that.
+
+## Container image
+
+The image is a multi-stage build: a builder stage compiles the dependencies, and a
+runtime stage carries only the virtualenv and the shared libraries the runtime
+needs. The compiler and the headers do not reach the final image.
+
+The service runs as an unprivileged user (`app`, uid 1000). It owns exactly one
+writable path: the state directory.
+
+### The single writable path
+
+`/var/lib/agentmemory-web-ingest` is the only path the service persists to, and it
+is declared as a volume. Everything the service keeps — the SQLite store, the
+generated web token — lives inside it, so one volume covers the whole deployment
+and the store survives container replacement.
+
+`WEB_INGEST_STATE_DIR` is set to that path in the image, so the default inside a
+container is already correct and the operator does not have to remember it.
+
+### What the operator supplies
+
+The image holds no secrets and no configuration. Everything comes from the
+environment or from a mounted file:
+
+| Variable | Purpose |
+|---|---|
+| `AGENTMEMORY_URL` | Base URL of the agentmemory daemon |
+| `AGENTMEMORY_SECRET` | Bearer token for the MCP endpoint (or `AGENTMEMORY_SECRET_FILE`) |
+| `AGENTMEMORY_PROJECT` | Project scope for written memories |
+| `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL` | The distillation LLM |
+| `WEB_INGEST_WEB_TOKEN` | Token for the web page (or `WEB_INGEST_WEB_TOKEN_FILE`) |
+| `WEB_INGEST_CONFIG` | Optional TOML configuration file |
+
+A configuration file may be mounted and pointed at with `WEB_INGEST_CONFIG`. It
+carries the deployment's shape and never a secret — see "Secrets".
+
+### Running it
+
+```
+docker build -t agentmemory-web-ingest .
+
+docker run -d \
+  --name web-ingest \
+  -p 8787:8787 \
+  -v web-ingest-state:/var/lib/agentmemory-web-ingest \
+  -e AGENTMEMORY_URL=http://10.0.0.5:3111 \
+  -e AGENTMEMORY_SECRET_FILE=/run/secrets/agentmemory_secret \
+  -e LLM_BASE_URL=https://api.example.com/v1 \
+  -e LLM_API_KEY_FILE=/run/secrets/llm_key \
+  -e LLM_MODEL=gpt-4o-mini \
+  -e WEB_INGEST_WEB_TOKEN_FILE=/run/secrets/web_token \
+  agentmemory-web-ingest run --with-web
+```
+
+Secrets are mounted as files rather than passed as environment variables, because
+an environment variable is visible in `docker inspect` and in `kubectl describe
+pod`, and a mounted secret file is not.
+
+The web port is published so the page is reachable from the host. Publishing it is
+safe because the page requires a token; see "Authentication".
+
+### The healthcheck
+
+The image declares a `HEALTHCHECK` that runs `agentmemory-web-ingest healthcheck`.
+The check performs the agentmemory authentication handshake and exits zero only if
+the daemon is reachable and the credentials are accepted.
+
+It checks agentmemory rather than the web page because agentmemory is the one
+dependency the service cannot work without. A probe against the web page would
+report the container unhealthy while it was doing its actual job, since `run` mode
+starts no web server.
+
+This also means the healthcheck is meaningful for the startup-ordering problem: a
+container whose daemon is not up yet reports unhealthy until the daemon is
+reachable, which is the signal an orchestrator needs to stop restarting it.
+
+### The entry point
+
+The image's entrypoint is the `agentmemory-web-ingest` console script and its
+default command is `run`. Any subcommand can be given instead:
+
+```
+docker run --rm agentmemory-web-ingest status
+docker run --rm agentmemory-web-ingest web
+```
+
+The `run` command takes `--with-web` to start the web page alongside the
+scheduler. Running `web` on its own is for the case where the page is wanted
+without the scheduler — which also means without automatic feed polling.
 
 ## Failure handling
 
@@ -1236,7 +1351,8 @@ there is never a question of which source wins for a given setting:
 | `WEB_INGEST_MAX_ARTICLES_PER_CYCLE` | `ingest.max_articles_per_cycle` | `20` | Articles processed per cycle. |
 | `WEB_INGEST_STATE_DIR` | `state.dir` | `~/.agentmemory-web-ingest` | Directory holding the local state. Created on startup if absent. |
 | `WEB_INGEST_STATE_DB` | `state.db` | `state.db` inside the state directory | SQLite file name. Absolute paths override the state directory and are used as-is. |
-| `WEB_INGEST_WEB_PORT` | `web.port` | `8787` | Port for the web page. The server binds to loopback only; the port is configurable, the address is not. |
+| `WEB_INGEST_WEB_HOST` | `web.host` | `127.0.0.1` | Address the web page binds to. The container image sets `0.0.0.0`. |
+| `WEB_INGEST_WEB_PORT` | `web.port` | `8787` | Port for the web page. |
 | `WEB_INGEST_WEB_TOKEN` | — (environment only) | — | Bearer token for the web page. **Required** unless the service generates one. |
 | `WEB_INGEST_WEB_TOKEN_FILE` | `web.token_file` | — | Path to a file holding the web token. |
 | `LOG_LEVEL` | `logging.level` | `INFO` | Standard logging level. |
@@ -1543,14 +1659,15 @@ a token supplied through the environment is used instead of generating one.
   obvious fix is a short-lived in-memory cache of recently submitted URLs, which
   would prevent accidental double-submission without persisting anything. Whether
   that is worth the added state is not decided here.
-- **Web page in a container.** The page binds to loopback, which means a container
-  publishing it needs a port mapping to reach it. The token requirement (see
+- **Web page in a container.** The container image sets the bind address to
+  `0.0.0.0`, so a container publishes the page with `-p`. The token requirement (see
   "Authentication") means a published port is not an open port, but the token still
   has to reach the operator — whether by reading the generated file out of the
   container, by mounting one as a secret, or by printing it in the logs is a
   deployment decision the design does not make.
-- **HTTPS in front of the page.** The service serves plain HTTP and binds to
-  loopback, which is fine for a local page or a tunnel that terminates elsewhere.
+- **HTTPS in front of the page.** The service serves plain HTTP, which is fine for a
+  local page, a container behind a reverse proxy, or a tunnel that terminates
+  elsewhere.
   A page exposed directly over a network would want TLS, which means either a
   reverse proxy in front of it or the service terminating TLS itself. Neither is
   designed here; the cookie's `Secure` attribute is already conditional on the

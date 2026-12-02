@@ -1,0 +1,37 @@
+# Build context excludes: everything the image does not need.
+
+.git
+.gitignore
+.github
+
+# Local development
+.venv
+venv
+.env
+.env.*
+config.local.*
+*.db
+*.sqlite3
+*.sqlite
+
+# Python build artefacts
+__pycache__
+*.py[cod]
+*.egg-info
+build
+dist
+.pytest_cache
+.ruff_cache
+.mypy_cache
+.coverage
+htmlcov
+
+# Tests are not in the image; the design doc is not either.
+tests
+docs
+
+# Editor / OS
+.idea
+.vscode
+.DS_Store
+Thumbs.db

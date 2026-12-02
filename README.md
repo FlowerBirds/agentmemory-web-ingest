@@ -115,7 +115,9 @@ mode `0600`; read it to log in. To supply your own, use `WEB_INGEST_WEB_TOKEN` o
 `WEB_INGEST_WEB_TOKEN_FILE`. As with the other secrets, the token may not appear in
 the TOML configuration file.
 
-The server binds to loopback only, with no option to bind elsewhere.
+The server binds to `127.0.0.1` by default; set `WEB_INGEST_WEB_HOST` to change it.
+The container image sets it to `0.0.0.0`, because inside a container a
+loopback-bound service is unreachable from the host however the port is mapped.
 
 Manually submitted URLs are checked before any connection is made: loopback, private
 and link-local addresses are rejected, as are non-HTTP schemes. The check runs again
@@ -139,6 +141,40 @@ produced. Re-adding the feed then resumes where it left off: articles whose cont
 is unchanged are skipped without calling the LLM. Nothing is deleted from
 agentmemory — removing ingested knowledge remains an operator action against
 agentmemory directly.
+
+## Docker
+
+```
+docker build -t agentmemory-web-ingest .
+
+docker run -d \
+  --name web-ingest \
+  -p 8787:8787 \
+  -v web-ingest-state:/var/lib/agentmemory-web-ingest \
+  -e AGENTMEMORY_URL=http://10.0.0.5:3111 \
+  -e AGENTMEMORY_SECRET_FILE=/run/secrets/agentmemory_secret \
+  -e LLM_BASE_URL=https://api.example.com/v1 \
+  -e LLM_API_KEY_FILE=/run/secrets/llm_key \
+  -e LLM_MODEL=gpt-4o-mini \
+  -e WEB_INGEST_WEB_TOKEN_FILE=/run/secrets/web_token \
+  agentmemory-web-ingest run --with-web
+```
+
+The image is a multi-stage build: the compiler and headers stay in the builder
+stage, and the runtime stage carries only the virtualenv and the shared libraries.
+The service runs as an unprivileged user.
+
+`/var/lib/agentmemory-web-ingest` is the only path the container writes to, and it
+is declared as a volume — one volume covers the SQLite store and the generated web
+token, and the store survives container replacement.
+
+Secrets are mounted as files rather than passed as environment variables, because an
+environment variable is visible in `docker inspect`.
+
+The image's healthcheck runs `agentmemory-web-ingest healthcheck`, which performs
+the agentmemory authentication handshake. It checks the daemon rather than the web
+page because agentmemory is the dependency the service cannot work without — and
+because `run` mode starts no web server.
 
 ## Configuration
 
