@@ -38,7 +38,7 @@ feedreader -> fetcher -> extractor -> distiller -> dedupgate -> writer -> agentm
 | `writer` | Writes memories over MCP (`mem::remember`) |
 | `store` | SQLite record of ingested URLs, content hashes and memory ids |
 | `scheduler` | Polls feeds on an interval; picks up ad-hoc URL requests |
-| `config` | Environment parsing and validation |
+| `config` | Environment and TOML parsing, merge, validation |
 | `cli` | `argparse` entry point |
 
 The `dedupgate` is deliberately pure and dependency-free — it is the one place where a
@@ -54,18 +54,73 @@ Runtime dependencies: `feedparser`, `trafilatura`, `httpx`.
 agentmemory-web-ingest run              # start the scheduler loop (daemon mode)
 agentmemory-web-ingest ingest <url>     # ingest one URL now, in the foreground
 agentmemory-web-ingest status           # print the store's contents
+agentmemory-web-ingest config           # print the resolved configuration
 ```
 
 `ingest` is the manual path for "a URL I found by hand". `run` is the scheduled path
-for feeds.
+for feeds. `config` prints each setting's value and where it came from
+(`environment`, `file: <path>`, or `default`), with secrets redacted.
 
 ## Configuration
 
-All configuration is environment variables, read once at startup. Service-specific
-variables are prefixed `WEB_INGEST_`; the `AGENTMEMORY_*` variables keep their names
-because they refer to the agentmemory daemon's own settings. See the
+Configuration is resolved once at startup from three sources, in descending priority:
+
+1. Environment variables
+2. A TOML configuration file, named by `WEB_INGEST_CONFIG`
+3. Built-in defaults
+
+Environment variables alone are sufficient — the file is optional and is the right
+home for a deployment's shape (endpoints, model, feed list, intervals), while the
+environment is the right home for what differs per process and for secret injection.
+Every TOML key has exactly one environment-variable equivalent; the full mapping
+table is in the
 [Configuration](docs/superpowers/specs/2026-12-02-web-knowledge-ingest-design.md#configuration)
-table in the design document for the full list and defaults. The required ones are:
+section of the design document.
+
+```toml
+# /etc/agentmemory-web-ingest/config.toml
+
+[agentmemory]
+url = "http://127.0.0.1:3111"
+project = "web-knowledge"
+
+[llm]
+base_url = "https://api.example.com/v1"
+model = "gpt-4o-mini"
+timeout = 120
+
+[ingest]
+feeds = ["https://example.com/feed.xml"]
+feed_poll_interval = 1800
+dedup_threshold = 0.7
+
+[state]
+dir = "/var/lib/agentmemory-web-ingest"
+```
+
+Unknown sections and unknown keys are startup errors, so a typo like
+`dedup_treshold` fails loudly instead of silently running on the default threshold.
+
+### Secrets
+
+`AGENTMEMORY_SECRET` and `LLM_API_KEY` are secrets. Each may be supplied either in
+the environment or in a file named by the matching `*_FILE` variable, whose contents
+are the secret:
+
+```toml
+[llm]
+api_key_file = "/run/secrets/llm_key"
+```
+
+The file form keeps the secret out of `docker inspect` and `kubectl describe pod`.
+When both forms are set, the file wins and the shadowed variable is logged.
+
+**A secret value may not appear in the TOML file** — `[agentmemory].secret` and
+`[llm].api_key` are rejected as unknown keys. The configuration file is meant to be
+committed, mounted from a ConfigMap, or readable while debugging, so it must be safe
+to read. Only the environment and mounted secret files carry values that must not be.
+
+The required settings are:
 
 | Variable | Meaning |
 |---|---|

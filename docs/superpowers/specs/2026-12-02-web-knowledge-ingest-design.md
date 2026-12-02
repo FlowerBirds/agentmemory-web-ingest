@@ -72,6 +72,8 @@ service produces raw page data rather than distilled memories.
 | D6 | Every memory carries a prefix identifying its article and role | The prefix lets a re-crawl find and supersede its own predecessor, and separates sibling points on ASCII bodies. It cannot separate siblings on CJK bodies — see "Root cause". |
 | D7 | A local deduplication gate runs before writing, and is the primary separation mechanism | Measured: no prefix scheme can separate two key points whose CJK bodies are near-identical, because agentmemory tokenises CJK as character bigrams. The gate guarantees the invariant that agentmemory does not. |
 | D8 | The LLM is used for distillation only | agentmemory already owns summarisation and consolidation for its own observations. Two LLM pipelines over the same corpus produce conflicting abstractions. |
+| D9 | Configuration comes from environment variables and an optional TOML file; the file may not hold secrets | A container's configuration is assembled from several places — a mounted config file, one environment variable per secret, a volume for the state. A TOML file is the right home for a deployment's shape; the environment is the right home for what differs per process and for secret injection. Secrets are excluded from the file so it stays safe to commit, mount from a ConfigMap, or read while debugging. Parsed with `tomllib`, which is stdlib from 3.11 — no new dependency. |
+| D10 | The state directory is configured separately from the state file | A container needs exactly one volume mounted. Separating the directory from the file name means one volume covers the database and anything added later, while a developer can still point a single variable at an exact path. |
 
 ## Architecture
 
@@ -129,7 +131,7 @@ agentmemory-web-ingest/
 │       ├── __init__.py
 │       ├── __main__.py        # python -m agentmemory_web_ingest
 │       ├── cli.py             # argparse entry point: run, ingest, status
-│       ├── config.py          # env parsing + validation
+│       ├── config.py          # env + TOML parsing, merge, validation
 │       ├── feedreader.py
 │       ├── fetcher.py
 │       ├── extractor.py
@@ -145,6 +147,11 @@ agentmemory-web-ingest/
 `jaccard.py` is a separate module from `dedupgate.py` because it is a direct port of
 another project's function and must be verifiable against it on its own.
 
+`config.py` resolves the three configuration sources and validates the merged
+result. It is the only module that reads the environment or the configuration file,
+so every other module receives an already-validated settings object and never has to
+ask where a value came from.
+
 **Runtime dependencies:** `feedparser`, `trafilatura`, `httpx`. **Development
 dependencies:** `pytest`, `pytest-asyncio`, `respx` (HTTP mocking).
 
@@ -155,9 +162,15 @@ dependencies:** `pytest`, `pytest-asyncio`, `respx` (HTTP mocking).
 | `run` | Start the scheduler loop (the daemon mode) |
 | `ingest <url>` | Ingest a single URL now, in the foreground, and print the report |
 | `status` | Print the store's contents: feeds, articles ingested, failures |
+| `config` | Print the resolved configuration with secrets redacted, and where each value came from |
 
 `ingest` is the manual path for "a URL I found by hand". `run` is the scheduled path for
-feeds.
+feeds. `config` exists because a container's configuration is assembled from several
+places — a mounted config file, an environment variable per secret, a volume mount for
+the state — and an operator needs to see what the process actually resolved without
+reading every source. It prints each setting's value and its origin (`environment`,
+`file: /etc/.../config.toml`, or `default`), with secret values replaced by a
+placeholder.
 
 ## Data flow
 
@@ -510,9 +523,10 @@ memory unless explicitly shared. `agentId` is left unset so the content is share
 agents by default — the point of the service is to improve every agent's recall.
 
 **The service holds a write credential.** `AGENTMEMORY_SECRET` grants full read and
-write access to the memory store. It is read from the environment, never written to
-disk in the clear, and never logged. If the service writes a diagnostic report, the
-secret is redacted from it.
+write access to the memory store. It is read from the environment or from a mounted
+secret file, never written to disk in the clear by the service, and never logged. If
+the service writes a diagnostic report, the secret is redacted from it. The
+configuration file is not a place a secret may live — see "Secrets".
 
 ## Failure handling
 
@@ -566,33 +580,107 @@ re-ingest (see "Prefix derivation").
 
 ## Configuration
 
-All configuration is environment variables, read once at startup. Service-specific
-variables are prefixed `WEB_INGEST_`; the three `AGENTMEMORY_*` variables keep their
-names because they refer to the agentmemory daemon's own settings and match what the
-agentmemory plugins and MCP shim already read.
+Configuration is resolved once at startup from three sources, in descending priority:
 
-| Variable | Default | Meaning |
-|---|---|---|
-| `AGENTMEMORY_URL` | `http://127.0.0.1:3111` | agentmemory REST base. The MCP endpoint is `<base>/agentmemory/mcp`. |
-| `AGENTMEMORY_SECRET` | — | **Required.** Bearer token for the MCP endpoint. |
-| `AGENTMEMORY_PROJECT` | `web-knowledge` | `project` value set on every written memory. |
-| `LLM_BASE_URL` | — | OpenAI-compatible endpoint base for the distillation LLM. |
-| `LLM_API_KEY` | — | Key for the distillation LLM. |
-| `LLM_MODEL` | — | Model id for the distillation LLM. |
-| `WEB_INGEST_FEEDS` | — | Comma-separated feed URLs, or a path to a JSON file of feed descriptors. |
-| `WEB_INGEST_FEED_POLL_INTERVAL` | `1800` | Seconds between polls of each feed. |
-| `WEB_INGEST_DEDUP_THRESHOLD` | `0.7` | Within-article point similarity threshold. Must match agentmemory's. |
-| `WEB_INGEST_MIN_POINTS` | `1` | Minimum key points after dedup; below this the article is skipped. |
-| `WEB_INGEST_MAX_POINTS` | `8` | Maximum key points per article. |
-| `WEB_INGEST_MIN_TEXT_CHARS` | `500` | Minimum extracted text length. |
-| `WEB_INGEST_MAX_HTML_BYTES` | `5242880` | Maximum article body size. |
-| `WEB_INGEST_FETCH_TIMEOUT` | `30` | Per-request timeout, seconds. |
-| `WEB_INGEST_MAX_WRITE_ATTEMPTS` | `3` | Write retries before the article is marked failed. |
-| `WEB_INGEST_MAX_FEED_FAILURES` | `10` | Consecutive poll failures before a feed is disabled. |
-| `WEB_INGEST_MAX_ARTICLES_PER_CYCLE` | `20` | Articles processed per cycle. |
-| `WEB_INGEST_STATE_DIR` | `~/.agentmemory-web-ingest` | Directory holding the local state. Created on startup if absent. |
-| `WEB_INGEST_STATE_DB` | `state.db` inside `WEB_INGEST_STATE_DIR` | SQLite file name. Absolute paths override `WEB_INGEST_STATE_DIR` and are used as-is. |
-| `LOG_LEVEL` | `INFO` | Standard logging level. |
+1. **Environment variables** — highest priority, so a container can override any
+   file-provided value without editing the file.
+2. **A TOML configuration file** — one optional file, named by `WEB_INGEST_CONFIG`.
+3. **Built-in defaults.**
+
+Environment variables remain fully sufficient on their own: a deployment that sets
+only environment variables works exactly as it did before. The file is the right home
+for a deployment's *shape* — endpoints, model, feed list, intervals — while the
+environment is the right home for what differs per process and for secret injection.
+
+Service-specific environment variables are prefixed `WEB_INGEST_`; the three
+`AGENTMEMORY_*` variables keep their names because they refer to the agentmemory
+daemon's own settings and match what the agentmemory plugins and MCP shim already
+read. `LOG_LEVEL` is unprefixed for the same reason.
+
+### The configuration file
+
+`WEB_INGEST_CONFIG` names the path to a TOML file. It is the one setting that cannot
+come from the file itself, for obvious reasons. The file is optional; when the
+variable is unset, no file is read.
+
+```toml
+# /etc/agentmemory-web-ingest/config.toml
+
+[agentmemory]
+url = "http://127.0.0.1:3111"
+project = "web-knowledge"
+
+[llm]
+base_url = "https://api.example.com/v1"
+model = "gpt-4o-mini"
+timeout = 120
+
+[ingest]
+feeds = [
+  "https://example.com/feed.xml",
+  "/etc/agentmemory-web-ingest/feeds.json",
+]
+feed_poll_interval = 1800
+dedup_threshold = 0.7
+min_points = 1
+max_points = 8
+
+[state]
+dir = "/var/lib/agentmemory-web-ingest"
+
+[logging]
+level = "INFO"
+```
+
+TOML is parsed with `tomllib`, which is in the standard library from Python 3.11.
+Configuration parsing therefore adds no runtime dependency.
+
+Each section maps to one concern: `[agentmemory]` is the daemon this service writes
+to, `[llm]` is the distillation model, `[ingest]` is the pipeline's behaviour,
+`[state]` is the local store, `[logging]` is the log level. A deployment that puts
+nothing but one endpoint in the file and everything else in the environment is
+perfectly valid.
+
+**Unknown keys are a startup error.** A typo like `dedup_treshold` would otherwise
+be silently ignored and the service would run with the default 0.7 threshold — a
+failure that produces wrong output rather than an error. Rejecting unknown keys
+inside a known section, and unknown sections outright, turns a typo into a message
+naming the file and the key.
+
+**Every key has one environment-variable equivalent.** The mapping is one-to-one, so
+there is never a question of which source wins for a given setting:
+
+| Environment variable | TOML key | Default | Meaning |
+|---|---|---|---|
+| `AGENTMEMORY_URL` | `agentmemory.url` | `http://127.0.0.1:3111` | agentmemory REST base. The MCP endpoint is `<base>/agentmemory/mcp`. |
+| `AGENTMEMORY_SECRET` | — (environment only) | — | **Required.** Bearer token for the MCP endpoint. |
+| `AGENTMEMORY_SECRET_FILE` | `agentmemory.secret_file` | — | Path to a file holding the bearer token. |
+| `AGENTMEMORY_PROJECT` | `agentmemory.project` | `web-knowledge` | `project` value set on every written memory. |
+| `LLM_BASE_URL` | `llm.base_url` | — | OpenAI-compatible endpoint base for the distillation LLM. |
+| `LLM_API_KEY` | — (environment only) | — | Key for the distillation LLM. |
+| `LLM_API_KEY_FILE` | `llm.api_key_file` | — | Path to a file holding the distillation LLM key. |
+| `LLM_MODEL` | `llm.model` | — | Model id for the distillation LLM. |
+| `LLM_TIMEOUT` | `llm.timeout` | `120` | Per-request timeout for the distillation LLM, seconds. |
+| `WEB_INGEST_FEEDS` | `ingest.feeds` | — | Feed sources. See "Feed sources" below. |
+| `WEB_INGEST_FEED_POLL_INTERVAL` | `ingest.feed_poll_interval` | `1800` | Seconds between polls of each feed. |
+| `WEB_INGEST_DEDUP_THRESHOLD` | `ingest.dedup_threshold` | `0.7` | Within-article point similarity threshold. Must match agentmemory's. |
+| `WEB_INGEST_MIN_POINTS` | `ingest.min_points` | `1` | Minimum key points after dedup; below this the article is skipped. |
+| `WEB_INGEST_MAX_POINTS` | `ingest.max_points` | `8` | Maximum key points per article. |
+| `WEB_INGEST_MIN_TEXT_CHARS` | `ingest.min_text_chars` | `500` | Minimum extracted text length. |
+| `WEB_INGEST_MAX_HTML_BYTES` | `ingest.max_html_bytes` | `5242880` | Maximum article body size. |
+| `WEB_INGEST_FETCH_TIMEOUT` | `ingest.fetch_timeout` | `30` | Per-request timeout for article fetches, seconds. |
+| `WEB_INGEST_MAX_WRITE_ATTEMPTS` | `ingest.max_write_attempts` | `3` | Write retries before the article is marked failed. |
+| `WEB_INGEST_MAX_FEED_FAILURES` | `ingest.max_feed_failures` | `10` | Consecutive poll failures before a feed is disabled. |
+| `WEB_INGEST_MAX_ARTICLES_PER_CYCLE` | `ingest.max_articles_per_cycle` | `20` | Articles processed per cycle. |
+| `WEB_INGEST_STATE_DIR` | `state.dir` | `~/.agentmemory-web-ingest` | Directory holding the local state. Created on startup if absent. |
+| `WEB_INGEST_STATE_DB` | `state.db` | `state.db` inside the state directory | SQLite file name. Absolute paths override the state directory and are used as-is. |
+| `LOG_LEVEL` | `logging.level` | `INFO` | Standard logging level. |
+| `WEB_INGEST_CONFIG` | — (environment only) | — | Path to the TOML configuration file. |
+
+`LLM_TIMEOUT` is separated from `WEB_INGEST_FETCH_TIMEOUT` because the two calls
+have wildly different cost profiles: an article fetch is a single HTTP GET, while a
+distillation call sends a whole article to a model and waits for a full structured
+response. A 30-second LLM timeout would fail on long articles under load.
 
 `WEB_INGEST_DEDUP_THRESHOLD` is deliberately configurable but its default matches
 agentmemory's hardcoded 0.7. Changing it away from 0.7 breaks the guarantee in
@@ -605,39 +693,107 @@ operator's personal recall unless deliberately shared. The default is a stable s
 that re-ingesting an article finds and supersedes its own earlier memories — the same
 requirement that makes the prefix slug stable.
 
+### Secrets
+
+Two settings are secret: `AGENTMEMORY_SECRET` (a full read/write credential on the
+memory store) and `LLM_API_KEY`. Each may be supplied in one of two ways:
+
+- **In the environment**, as the variable itself.
+- **In a file**, named by the matching `*_FILE` variable, whose entire contents are
+  the secret. Surrounding whitespace is stripped; the file is expected to hold the
+  secret and nothing else.
+
+The file form exists because an environment variable is visible in `docker inspect`,
+in `kubectl describe pod`, and in any process listing that shows the environment. A
+mounted secret file is not. When both forms are supplied, the **file wins** and a
+warning is logged naming the shadowed variable — the same precedence Docker's own
+`*_FILE` convention uses, and the safer default when a deployment sets both by
+accident.
+
+**The TOML file may not contain a secret value.** `[agentmemory].secret` and
+`[llm].api_key` are rejected as unknown keys, so a file carrying a plaintext
+credential fails at startup with a message naming the file and the key. The file may
+point at a secret file — `[llm].api_key_file = "/run/secrets/llm_key"` — because a
+path is not a secret. The distinction is deliberate: the configuration file is meant
+to be committed, mounted from a ConfigMap, or readable by anyone debugging the
+deployment, so it must be safe to read. Only the environment and the mounted secret
+files carry values that must not be.
+
+A missing or unreadable secret file is a startup error naming the path. An empty one
+is also an error: a truncated Kubernetes secret mount produces an empty file, and
+treating that as "no key configured" would produce a confusing 401 from the LLM
+provider instead of a clear message.
+
+### Feed sources
+
+`WEB_INGEST_FEEDS` (environment) is a comma-separated list; `ingest.feeds` (TOML) is
+an array of strings. Both produce the same internal list. An element is interpreted
+as follows:
+
+- Starting with `http://` or `https://` — a feed URL.
+- Otherwise — a path to a local JSON file containing feed descriptors.
+
+The rule is by prefix rather than by "does this path exist", so the same input always
+resolves the same way regardless of what happens to be on disk at the time. An
+element that is neither a URL nor a readable JSON file is a startup error naming the
+element.
+
 ### State path resolution
 
 The state directory and the state file are configured separately, because the two are
 set by different people in different deployments:
 
 - A **container operator** mounts a volume at a fixed path and sets
-  `WEB_INGEST_STATE_DIR=/var/lib/agentmemory-web-ingest`. Everything the service
-  persists lands inside that one directory, so one volume covers the database and
-  anything else added later.
+  `WEB_INGEST_STATE_DIR=/var/lib/agentmemory-web-ingest` (or `state.dir` in the
+  file). Everything the service persists lands inside that one directory, so one
+  volume covers the database and anything else added later.
 - A **developer** running the service locally usually wants the file in a predictable
   place and never touches either variable; the default
   `~/.agentmemory-web-ingest/state.db` applies.
 
 Resolution order for the database path:
 
-1. If `WEB_INGEST_STATE_DB` is an **absolute path**, it is used verbatim.
-   `WEB_INGEST_STATE_DIR` is ignored.
-2. Otherwise `WEB_INGEST_STATE_DB` is a **file name** resolved inside
-   `WEB_INGEST_STATE_DIR`.
-3. If `WEB_INGEST_STATE_DB` is unset, the file name defaults to `state.db`, resolved
-   the same way.
+1. If the state file setting (`WEB_INGEST_STATE_DB` / `state.db`) is an **absolute
+   path**, it is used verbatim. The state directory setting is ignored.
+2. Otherwise it is a **file name** resolved inside the state directory.
+3. If it is unset, the file name defaults to `state.db`, resolved the same way.
 
-A relative `WEB_INGEST_STATE_DB` combined with an unset `WEB_INGEST_STATE_DIR` falls
-back to the default directory — it never resolves against the process working
-directory, because that would make the store's location depend on how the service was
+A relative state file setting combined with an unset state directory falls back to
+the default directory — it never resolves against the process working directory,
+because that would make the store's location depend on how the service was
 launched.
 
-`WEB_INGEST_STATE_DIR` is created on startup if it does not exist (parents included).
+The state directory is created on startup if it does not exist (parents included).
 The service creates the directory, not the operator: a missing directory is a normal
 first-run condition, whereas a missing `AGENTMEMORY_SECRET` is a configuration error
 and must fail loudly. If the directory cannot be created or written to, startup fails
 with a clear error rather than degrading to an in-memory store — a silently volatile
 store would re-fetch and re-distil every article on each restart.
+
+### Validation and startup failure
+
+Every setting is validated after the three sources are merged, and validation errors
+name the source that supplied the offending value: the environment variable name, or
+the file path together with the TOML key. A typo in the environment and a typo in
+the file produce the same class of message, so the operator is not left guessing
+which one is wrong.
+
+Validation errors are **collected, not raised one at a time**. A deployment with
+three bad values should learn about all three from one failed start, not from three
+consecutive restarts. Startup therefore gathers every problem, prints them together,
+and exits non-zero.
+
+Checks that apply: numeric settings are within their documented range
+(`dedup_threshold` in [0, 1], `min_points` >= 0, `max_points` >= `min_points`,
+timeouts and byte caps positive); the LLM settings `base_url`, `model` and a key are
+all present; the agentmemory secret is present; the state directory's parent is
+writable or creatable; and the feed list, if given, is non-empty and each element
+resolves.
+
+The agentmemory URL is checked for shape only (scheme, host). The service does not
+probe the daemon at startup beyond the authentication check described in
+"Authentication" — a failed probe against a daemon that is slow to start would turn
+a restart-ordering problem into a crash loop.
 
 ## Testing
 
@@ -671,6 +827,21 @@ an absolute `WEB_INGEST_STATE_DB` overrides `WEB_INGEST_STATE_DIR`; a relative
 `WEB_INGEST_STATE_DB` falls back to `state.db` inside the directory; and a relative
 file name with an unset directory falls back to the default directory rather than the
 working directory.
+
+**Unit — configuration resolution.** Cover the merge precedence: an environment
+variable overrides the file, the file overrides the default, and an unset variable
+leaves the file's value in place. Assert the one-to-one mapping holds for every
+setting in the table — a key added to the file without a matching environment
+variable is a test failure, so the two cannot drift apart. Assert that an unknown
+section and an unknown key inside a known section are both startup errors, and that
+`[agentmemory].secret` and `[llm].api_key` are rejected specifically. Assert that a
+secret file supplies the secret, that the file wins over the environment variable of
+the same setting, and that a missing or empty secret file is an error.
+
+**Unit — validation.** Assert that each documented range violation is caught
+(`dedup_threshold` outside [0, 1], `max_points` below `min_points`, a non-positive
+timeout), that a missing LLM key or model is caught, and that multiple invalid
+settings are reported together in a single error rather than one per run.
 
 **Integration — against a real agentmemory.** Start agentmemory with an embedding
 provider, ingest one article with several key points, and assert that all of them come
