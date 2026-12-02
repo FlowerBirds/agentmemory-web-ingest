@@ -1,8 +1,9 @@
-# Web Knowledge Ingest Service — Design
+# agentmemory-web-ingest — Design
 
 **Date:** 2026-12-02
 **Status:** Design approved for implementation
-**Implementation language:** Python (separate repository — this document is the contract, not the code)
+**Name:** `agentmemory-web-ingest`
+**Implementation language:** Python 3.11+ (separate repository — this document is the contract, not the code)
 
 ## Goal
 
@@ -14,6 +15,28 @@ fetching, extraction and writing.
 The service is a **producer**, not part of agentmemory. It talks to agentmemory over HTTP
 only (MCP Streamable HTTP endpoint), so it can run on a different host from the agentmemory
 daemon.
+
+## Naming and distribution
+
+**Name:** `agentmemory-web-ingest` — a PyPI package and the repository name.
+
+**Separate repository.** The service has no code dependency on agentmemory; the only
+coupling is the HTTP contract described in "Interaction with agentmemory". Keeping it out
+of the agentmemory repository means agentmemory's npm-based release gate is unaffected, and
+the service versions on its own schedule.
+
+This also keeps the naming honest about scope. agentmemory's own packages are published
+under the `@agentmemory/*` npm scope (`@agentmemory/mcp`, `@agentmemory/fs-watcher`,
+`@agentmemory/pi`) and live inside the agentmemory repository under `packages/` or
+`integrations/`. This service is neither: it is a Python program with a different release
+train, so it uses a PyPI-style name without the npm scope. The name still leads with
+`agentmemory-` because that is what a user searching for "how do I feed articles into
+agentmemory" will type.
+
+**Naming rationale.** `web-ingest` follows the pattern of agentmemory's existing
+`fs-watcher`: a connector named for its source (`fs`, `web`) and its action (`watcher`,
+`ingest`). It deliberately avoids `scraper` and `crawler`, which would suggest the
+service produces raw page data rather than distilled memories.
 
 ## Scope
 
@@ -54,15 +77,15 @@ daemon.
 
 ```
                  ┌──────────────────────────────────────────┐
-                 │  web-ingest (Python service)             │
+                 │  agentmemory-web-ingest (Python 3.11+)  │
                  │                                          │
-  RSS/Atom ──────▶│  1. FeedReader    parse feed → entries   │
-                 │  2. Fetcher       GET entry.link          │
-  ad-hoc URL ───▶│  3. Extractor    HTML → main text         │
-                 │  4. Distiller    LLM → summary + points   │
-                 │  5. DedupGate    drop near-duplicate pts  │
-                 │  6. Writer       MCP JSON-RPC → agentmemory│
-                 │  7. Store        SQLite: seen URLs, hashes│
+  RSS/Atom ──────▶│  1. feedreader    parse feed → entries   │
+                 │  2. fetcher       GET entry.link          │
+  ad-hoc URL ───▶│  3. extractor    HTML → main text         │
+                 │  4. distiller    LLM → summary + points   │
+                 │  5. dedupgate    drop near-duplicate pts  │
+                 │  6. writer       MCP JSON-RPC → agentmemory│
+                 │  7. store        SQLite: seen URLs, hashes│
                  └──────────────────────────────────────────┘
                                        │ HTTP (JSON-RPC)
                                        ▼
@@ -95,6 +118,47 @@ The `dedupgate` is deliberately pure and dependency-free: it is the one place wh
 silent correctness bug would corrupt the corpus, so it must be unit-testable without
 network, LLM or agentmemory.
 
+### Python project layout
+
+```
+agentmemory-web-ingest/
+├── pyproject.toml
+├── README.md
+├── src/
+│   └── agentmemory_web_ingest/
+│       ├── __init__.py
+│       ├── __main__.py        # python -m agentmemory_web_ingest
+│       ├── cli.py             # argparse entry point: run, ingest, status
+│       ├── config.py          # env parsing + validation
+│       ├── feedreader.py
+│       ├── fetcher.py
+│       ├── extractor.py
+│       ├── distiller.py
+│       ├── dedupgate.py       # pure; no I/O imports
+│       ├── jaccard.py         # faithful port of agentmemory's jaccardSimilarity
+│       ├── writer.py          # MCP JSON-RPC client
+│       ├── store.py           # SQLite
+│       └── scheduler.py
+└── tests/
+```
+
+`jaccard.py` is a separate module from `dedupgate.py` because it is a direct port of
+another project's function and must be verifiable against it on its own.
+
+**Runtime dependencies:** `feedparser`, `trafilatura`, `httpx`. **Development
+dependencies:** `pytest`, `pytest-asyncio`, `respx` (HTTP mocking).
+
+**Entry point:** `agentmemory-web-ingest` console script, with subcommands:
+
+| Command | Purpose |
+|---|---|
+| `run` | Start the scheduler loop (the daemon mode) |
+| `ingest <url>` | Ingest a single URL now, in the foreground, and print the report |
+| `status` | Print the store's contents: feeds, articles ingested, failures |
+
+`ingest` is the manual path for "a URL I found by hand". `run` is the scheduled path for
+feeds.
+
 ## Data flow
 
 ### Per-article ingestion
@@ -102,10 +166,10 @@ network, LLM or agentmemory.
 1. **Select.** The scheduler produces a list of `FeedEntry` objects to process: new feed
    items (GUID unseen in the store) plus any ad-hoc URLs queued for manual ingestion.
 2. **Fetch.** `fetcher` GETs the entry link. Rejects non-HTML content types and bodies
-   above `MAX_HTML_BYTES` (default 5 MB). Retries transient failures with backoff;
+   above `WEB_INGEST_MAX_HTML_BYTES` (default 5 MB). Retries transient failures with backoff;
    permanent failures (404, 410, 403) are recorded and skipped.
 3. **Extract.** `extractor` returns `{title, canonical_url, text}`. When
-   `trafilatura` yields too little text (< `MIN_TEXT_CHARS`, default 500), the article is
+   `trafilatura` yields too little text (< `WEB_INGEST_MIN_TEXT_CHARS`, default 500), the article is
    skipped as low-value rather than distilled into noise.
 4. **Distil.** `distiller` sends the text to the LLM with a fixed prompt and a strict
    output schema. The prompt asks for:
@@ -119,7 +183,7 @@ network, LLM or agentmemory.
    writing a partial memory set.
 5. **Deduplicate.** `dedupgate` computes pairwise similarity over the distilled points
    using the same tokenisation agentmemory uses, and drops any point whose similarity to
-   an earlier point exceeds `DEDUP_THRESHOLD` (0.7). Dropped points are reported, not
+   an earlier point exceeds `WEB_INGEST_DEDUP_THRESHOLD` (0.7). Dropped points are reported, not
    silently discarded. If dropping leaves fewer than one point, the article is skipped.
 6. **Write.** `writer` issues one `tools/call` per memory, in order: the summary first,
    then the key points. Each call uses `add_memory` (the AML alias for `memory_save`,
@@ -296,7 +360,7 @@ problem.
 
 Therefore the service does not rely on the prefix alone. The `dedupgate` computes
 pairwise similarity across the distilled points **before** any write, using the same
-tokenisation rules, and drops points that exceed `DEDUP_THRESHOLD` against an earlier
+tokenisation rules, and drops points that exceed `WEB_INGEST_DEDUP_THRESHOLD` against an earlier
 sibling. This makes the invariant explicit and testable:
 
 > Within one article, no two written key points may exceed the agentmemory supersession
@@ -392,7 +456,7 @@ an unauthenticated write endpoint would let anything on the host inject memories
 | HTTP 200, result carries `isError: true` | Tool-level error (bad arguments, validation). Do not retry — fail the article and log the message |
 | HTTP 401 | Authentication failure. Do not retry; fail fast and surface the configuration error |
 | HTTP 4xx other | Permanent failure; fail the article |
-| HTTP 5xx / timeout / connection error | Transient; retry with exponential backoff, up to `MAX_WRITE_ATTEMPTS` (default 3) |
+| HTTP 5xx / timeout / connection error | Transient; retry with exponential backoff, up to `WEB_INGEST_MAX_WRITE_ATTEMPTS` (default 3) |
 
 The service treats a write as successful only when it has read back `success: true` and
 a memory id.
@@ -454,14 +518,14 @@ secret is redacted from it.
 
 | Failure | Handling |
 |---|---|
-| Feed unreachable | Log, keep the previous schedule, retry on the next tick. A feed that fails repeatedly is disabled after `MAX_FEED_FAILURES` (default 10) and reported. |
+| Feed unreachable | Log, keep the previous schedule, retry on the next tick. A feed that fails repeatedly is disabled after `WEB_INGEST_MAX_FEED_FAILURES` (default 10) and reported. |
 | Article fetch fails (transient) | Retry with backoff; skip this cycle if still failing. The store records nothing, so the next poll retries it. |
 | Article fetch fails (permanent: 404/410/403) | Record the URL as permanently failed; do not retry on later polls. |
 | Article yields too little text | Skip and record. A page that is mostly navigation or a paywall stub has no knowledge value. |
 | LLM call fails | Retry with backoff. If the article still fails, skip it; it will be retried on the next poll because nothing is recorded. |
 | LLM returns malformed output | Fail the article. Never write a partial memory set — a summary without its key points, or key points without a summary, leaves the corpus inconsistent. |
 | Dedup gate drops everything | Skip the article and report it. The content was too self-similar to be useful. |
-| Write fails transiently | Retry with backoff, up to `MAX_WRITE_ATTEMPTS`. A retry may create a duplicate memory: `mem::remember` assigns a fresh id on every call, and the request may have reached agentmemory even when the response was lost. The dedup gate does not cover this case because it runs before any write. Duplicates are bounded by `MAX_WRITE_ATTEMPTS` and are visible in the store's report. |
+| Write fails transiently | Retry with backoff, up to `WEB_INGEST_MAX_WRITE_ATTEMPTS`. A retry may create a duplicate memory: `mem::remember` assigns a fresh id on every call, and the request may have reached agentmemory even when the response was lost. The dedup gate does not cover this case because it runs before any write. Duplicates are bounded by `WEB_INGEST_MAX_WRITE_ATTEMPTS` and are visible in the store's report. |
 | Write fails permanently | Record the article as failed with the reason. Do not write partial sets — if the summary succeeds and a key point fails, the article is left with an incomplete set. The report lists it for manual attention. |
 
 The service never deletes from agentmemory. Removing ingested content is an operator
@@ -487,10 +551,10 @@ re-ingest (see "Prefix derivation").
 
 ## Scheduling
 
-- Feeds are polled on a fixed interval (`FEED_POLL_INTERVAL`, default 30 minutes). Each
+- Feeds are polled on a fixed interval (`WEB_INGEST_FEED_POLL_INTERVAL`, default 30 minutes). Each
   feed has its own interval and its own `ETag` / `Last-Modified` conditional GET.
 - Ad-hoc URLs are processed at the start of every cycle, ahead of feed items.
-- The service processes at most `MAX_ARTICLES_PER_CYCLE` (default 20) articles per
+- The service processes at most `WEB_INGEST_MAX_ARTICLES_PER_CYCLE` (default 20) articles per
   cycle, so a large feed backlog is drained over several cycles rather than in one
   burst.
 - Writes within one cycle are sequential. `mem::remember` serialises on a per-process
@@ -500,7 +564,10 @@ re-ingest (see "Prefix derivation").
 
 ## Configuration
 
-All configuration is environment variables, read once at startup.
+All configuration is environment variables, read once at startup. Service-specific
+variables are prefixed `WEB_INGEST_`; the three `AGENTMEMORY_*` variables keep their
+names because they refer to the agentmemory daemon's own settings and match what the
+agentmemory plugins and MCP shim already read.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -510,22 +577,30 @@ All configuration is environment variables, read once at startup.
 | `LLM_BASE_URL` | — | OpenAI-compatible endpoint base for the distillation LLM. |
 | `LLM_API_KEY` | — | Key for the distillation LLM. |
 | `LLM_MODEL` | — | Model id for the distillation LLM. |
-| `FEEDS` | — | Comma-separated feed URLs, or a path to a JSON file of feed descriptors. |
-| `FEED_POLL_INTERVAL` | `1800` | Seconds between polls of each feed. |
-| `DEDUP_THRESHOLD` | `0.7` | Within-article point similarity threshold. Must match agentmemory's. |
-| `MIN_POINTS` | `1` | Minimum key points after dedup; below this the article is skipped. |
-| `MAX_POINTS` | `8` | Maximum key points per article. |
-| `MIN_TEXT_CHARS` | `500` | Minimum extracted text length. |
-| `MAX_HTML_BYTES` | `5242880` | Maximum article body size. |
-| `FETCH_TIMEOUT` | `30` | Per-request timeout, seconds. |
-| `MAX_WRITE_ATTEMPTS` | `3` | Write retries before the article is marked failed. |
-| `MAX_FEED_FAILURES` | `10` | Consecutive poll failures before a feed is disabled. |
-| `MAX_ARTICLES_PER_CYCLE` | `20` | Articles processed per cycle. |
-| `STATE_DB` | `~/.web-ingest/state.db` | SQLite path. |
+| `WEB_INGEST_FEEDS` | — | Comma-separated feed URLs, or a path to a JSON file of feed descriptors. |
+| `WEB_INGEST_FEED_POLL_INTERVAL` | `1800` | Seconds between polls of each feed. |
+| `WEB_INGEST_DEDUP_THRESHOLD` | `0.7` | Within-article point similarity threshold. Must match agentmemory's. |
+| `WEB_INGEST_MIN_POINTS` | `1` | Minimum key points after dedup; below this the article is skipped. |
+| `WEB_INGEST_MAX_POINTS` | `8` | Maximum key points per article. |
+| `WEB_INGEST_MIN_TEXT_CHARS` | `500` | Minimum extracted text length. |
+| `WEB_INGEST_MAX_HTML_BYTES` | `5242880` | Maximum article body size. |
+| `WEB_INGEST_FETCH_TIMEOUT` | `30` | Per-request timeout, seconds. |
+| `WEB_INGEST_MAX_WRITE_ATTEMPTS` | `3` | Write retries before the article is marked failed. |
+| `WEB_INGEST_MAX_FEED_FAILURES` | `10` | Consecutive poll failures before a feed is disabled. |
+| `WEB_INGEST_MAX_ARTICLES_PER_CYCLE` | `20` | Articles processed per cycle. |
+| `WEB_INGEST_STATE_DB` | `~/.web-ingest/state.db` | SQLite path. |
 | `LOG_LEVEL` | `INFO` | Standard logging level. |
 
-`DEDUP_THRESHOLD` is deliberately configurable but its default matches agentmemory's
-hardcoded 0.7. Changing it away from 0.7 breaks the guarantee in "Supersession safety".
+`WEB_INGEST_DEDUP_THRESHOLD` is deliberately configurable but its default matches
+agentmemory's hardcoded 0.7. Changing it away from 0.7 breaks the guarantee in
+"Supersession safety".
+
+`AGENTMEMORY_PROJECT` defaults to `web-knowledge`, a separate project scope from the
+operator's own working memory. Because agentmemory scopes memories by `project` and
+`agentId` (`src/state/memory-utils.ts:27-33`), ingested knowledge stays out of the
+operator's personal recall unless deliberately shared. The default is a stable slug so
+that re-ingesting an article finds and supersedes its own earlier memories — the same
+requirement that makes the prefix slug stable.
 
 ## Testing
 
