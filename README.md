@@ -36,8 +36,8 @@ feedreader -> fetcher -> extractor -> distiller -> dedupgate -> writer -> agentm
 | `dedupgate` | Pure, dependency-free: drops key points too similar to a sibling |
 | `jaccard` | Faithful port of agentmemory's `jaccardSimilarity`, including the CJK-bigram path |
 | `writer` | Writes memories over MCP (`mem::remember`) |
-| `store` | SQLite record of ingested feed URLs, content hashes and memory ids |
-| `scheduler` | Polls feeds on an interval |
+| `store` | SQLite: the subscription list, plus ingested feed URLs, content hashes and memory ids |
+| `scheduler` | Polls the subscriptions on their intervals |
 | `pipeline` | Runs one article end to end: fetch → extract → distil → gate → write |
 | `webapp` | Loopback single-page server for submitting a URL by hand |
 | `urlguard` | Rejects URLs pointing at private, loopback and link-local addresses |
@@ -57,34 +57,46 @@ Runtime dependencies: `feedparser`, `trafilatura`, `httpx`.
 agentmemory-web-ingest run              # start the scheduler loop (daemon mode)
 agentmemory-web-ingest ingest <url>     # ingest a single URL now, in the foreground
 agentmemory-web-ingest web              # start the web page on loopback
+agentmemory-web-ingest feeds            # list the subscriptions
+agentmemory-web-ingest feeds add <url>  # add a subscription
+agentmemory-web-ingest feeds remove <url> # remove a subscription
 agentmemory-web-ingest status           # print the store's contents
 agentmemory-web-ingest config           # print the resolved configuration
 ```
 
 `ingest` is the manual path for "a URL I found by hand". `run` is the scheduled path
-for feeds. `web` serves the same manual path as a page. `config` prints each setting's
-value and where it came from (`environment`, `file: <path>`, or `default`), with
-secrets redacted.
+for feeds. `web` serves the same manual path as a page, plus subscription management.
+`config` prints each setting's value and where it came from (`environment`,
+`file: <path>`, or `default`), with secrets redacted.
 
 ## The web page
 
-A single page on `http://127.0.0.1:8787` for submitting a URL and seeing the result:
+A single page on `http://127.0.0.1:8787` for submitting a URL and managing the
+subscription list:
 
 ```
-┌────────────────────────────────┐
-│  Web Knowledge Ingest          │
-│                                │
-│  URL [______________________]  │
-│      [ 抓取 ]                   │
-│                                │
-│  ✓ 标题：Some article title     │
-│    3 个要点已写入 agentmemory   │
-└────────────────────────────────┘
+┌──────────────────────────────────────────────┐
+│  Web Knowledge Ingest                        │
+│                                              │
+│  URL [______________________] [ 抓取 ]        │
+│                                              │
+│  ✓ 标题：Some article title                   │
+│    3 个要点已写入 agentmemory                 │
+├──────────────────────────────────────────────┤
+│  订阅 (3)                                    │
+│                                              │
+│  https://example.com/feed.xml      [编辑][删除]│
+│    30 min · config · 上次轮询 12:04 · 正常    │
+│                                              │
+│  https://blog.example.org/rss.xml   [编辑][删除]│
+│    60 min · web · 上次轮询 12:01 · 正常       │
+│                                              │
+│  + 添加订阅                                   │
+└──────────────────────────────────────────────┘
 ```
 
-It is an alternative to `ingest <url>`, not a richer interface — it does the same
-thing, with the same report. Built on `http.server` from the standard library: no
-framework, no build step, no new dependency.
+Built on `http.server` from the standard library: no framework, no build step, no new
+dependency.
 
 The server binds to loopback only, with no option to bind elsewhere. The service
 holds a write credential for the memory store and fetches URLs on request, so
@@ -95,6 +107,24 @@ Manually submitted URLs are checked before any connection is made: loopback, pri
 and link-local addresses are rejected, as are non-HTTP schemes. The check runs again
 on the resolved address, so a hostname or a redirect cannot reach an address the
 guard rejected. Feed URLs are operator-configured and are not subject to this check.
+
+## Subscriptions
+
+The subscription list lives in the local store and is editable through the page or
+the `feeds` subcommands. The configuration file's `ingest.feeds` is an **import
+source**, not the list itself:
+
+- A feed in the configuration that is not in the store is added on startup.
+- A feed already in the store is left alone — an edit made through the page survives
+  a restart.
+- A feed removed from the configuration is not unsubscribed; removal is an explicit
+  act.
+
+Removing a subscription stops the polling but keeps the records of the articles it
+produced. Re-adding the feed then resumes where it left off: articles whose content
+is unchanged are skipped without calling the LLM. Nothing is deleted from
+agentmemory — removing ingested knowledge remains an operator action against
+agentmemory directly.
 
 ## Configuration
 

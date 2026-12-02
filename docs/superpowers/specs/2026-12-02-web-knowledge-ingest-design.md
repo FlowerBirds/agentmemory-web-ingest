@@ -53,7 +53,8 @@ service produces raw page data rather than distilled memories.
   memories instead of duplicating them.
 - A local store recording what has been ingested, so a feed poll can skip unchanged
   articles.
-- A minimal local web page for requesting a single URL by hand.
+- A local web page for requesting a single URL by hand and for managing the
+  subscription list.
 
 ### Out of scope
 
@@ -82,6 +83,9 @@ service produces raw page data rather than distilled memories.
 | D11 | Manually submitted URLs are not persisted | The operator has the URL in hand and wants it ingested now; the content ends up in agentmemory, which is the durable store. A local record of the request would be a second, redundant copy that no one reads. The consequence is accepted deliberately: submitting the same URL twice writes two memory sets, and the second does not supersede the first, because the slug is re-derived from the title each time rather than reused from the store. Feed articles keep the full local record, because for them the store is what makes an unchanged article skippable. |
 | D12 | The web page is a single page served over loopback, with no framework beyond the standard library | The page has one input and one result. A framework would add a dependency and a build step to a service whose point is that it is a small producer. `http.server` with `ThreadingHTTPServer` is enough. The cost is that the HTML is assembled by string formatting, which is acceptable at this size and is contained in one module. |
 | D13 | The web page refuses to fetch private and loopback addresses | The page accepts a URL typed by a human, and the service runs on a host with a reachable agentmemory daemon and a secret. Without a check, the page would let a request reach `127.0.0.1:3111`, the cloud metadata endpoint, or the container's own network — turning the service into a proxy for the host's internal services. The check applies to manual ingestion only; feed URLs are operator-configured and trusted. |
+| D14 | The store is the authoritative subscription list; the configuration file only imports into it | The subscription list must be editable at runtime and must survive a restart without being overwritten. If the configuration file were the definition of the list, a feed deleted through the page would come back on the next start, and there would be no way to remove a subscription. Making the store authoritative and the configuration an import source lets the page own the list while the configuration still works as a way to add feeds declaratively. |
+| D15 | Deleting a subscription tombstones the row instead of deleting it | Without a tombstone, a subscription deleted through the page would be re-imported at the next start, because the configuration still lists it. The tombstone is what makes a deletion durable. It is not a graveyard — removed rows are excluded from every query and have no undelete UI, because re-adding a feed from the page is the same operation. |
+| D16 | Deleting a subscription keeps the articles it produced | Re-adding a feed must not re-ingest articles already in the store. Supersession on re-ingest depends on the slug being reused from the `articles` table, so deleting those rows alongside the subscription would produce a second set of memories for content already ingested. Nothing is deleted from agentmemory either — removing ingested knowledge remains an operator action against agentmemory directly. |
 
 ## Architecture
 
@@ -116,15 +120,15 @@ only stateful component is the store.
 | Module | Responsibility | Depends on |
 |---|---|---|
 | `feedreader` | Fetch and parse RSS/Atom into `FeedEntry(title, link, published, guid)` | network |
-| `fetcher` | HTTP GET a URL, return raw HTML; enforces timeout, size cap, content-type | network |
+| `fetcher` | HTTP GET a URL, return raw HTML; enforces timeout, size cap, content-type; pins the connection to the validated address and re-checks every redirect hop | network, urlguard |
 | `extractor` | HTML → clean main text + title + canonical URL | `trafilatura` |
 | `distiller` | main text → `Distillation(summary, points[], concepts[], topics[])` | LLM client |
 | `dedupgate` | `Distillation` → filtered `Distillation`; drops points too similar to a sibling | none (pure) |
 | `writer` | `Distillation` → agentmemory memory writes | MCP client |
-| `store` | SQLite: which URLs were ingested, content hash, ingest timestamp | disk |
-| `scheduler` | Poll feeds on an interval | feedreader, store |
+| `store` | SQLite: the subscription list, which URLs were ingested, content hash, ingest timestamp | disk |
+| `scheduler` | Poll the subscriptions on their intervals | feedreader, store |
 | `pipeline` | Runs one article through fetch → extract → distil → gate → write; returns a report | fetcher, extractor, distiller, dedupgate, writer |
-| `webapp` | Serves the single-page UI over loopback; accepts a URL and returns the report | pipeline |
+| `webapp` | Serves the single-page UI over loopback; ingests a URL and manages subscriptions | pipeline, store |
 | `urlguard` | Rejects URLs pointing at private, loopback and link-local addresses | none (pure) |
 
 The `dedupgate` is deliberately pure and dependency-free: it is the one place where a
@@ -185,16 +189,26 @@ dependencies:** `pytest`, `pytest-asyncio`, `respx` (HTTP mocking).
 | `run` | Start the scheduler loop (the daemon mode) |
 | `ingest <url>` | Ingest a single URL now, in the foreground, and print the report |
 | `web` | Start the web page on loopback |
+| `feeds` | List the subscriptions — the CLI counterpart of the page's list |
+| `feeds add <url>` | Add a subscription |
+| `feeds remove <url>` | Remove a subscription |
 | `status` | Print the store's contents: feeds, articles ingested, failures |
 | `config` | Print the resolved configuration with secrets redacted, and where each value came from |
 
 `ingest` is the manual path for "a URL I found by hand". `run` is the scheduled path for
-feeds. `web` serves the same manual path as a page. `config` exists because a
-container's configuration is assembled from several places — a mounted config file, an
-environment variable per secret, a volume mount for the state — and an operator needs
-to see what the process actually resolved without reading every source. It prints each
-setting's value and its origin (`environment`, `file: /etc/.../config.toml`, or
-`default`), with secret values replaced by a placeholder.
+feeds. `web` serves the same manual path as a page, plus the subscription management
+the `feeds` subcommands provide. `config` exists because a container's configuration
+is assembled from several places — a mounted config file, an environment variable per
+secret, a volume mount for the state — and an operator needs to see what the process
+actually resolved without reading every source. It prints each setting's value and its
+origin (`environment`, `file: /etc/.../config.toml`, or `default`), with secret values
+replaced by a placeholder.
+
+The `feeds` subcommands and the page's subscription list are two front ends over the
+same store operations. The CLI is the scriptable path — it is what a provisioning
+script uses — and the page is the interactive one. Neither owns the logic; the store
+does, and the web page's endpoints call exactly the methods the `feeds` subcommands
+call.
 
 ## Data flow
 
@@ -482,17 +496,65 @@ same thing.
 
 | Route | Method | Purpose |
 |---|---|---|
-| `/` | GET | The page: a URL field, a submit button, and a result area |
+| `/` | GET | The page: a URL field, a submit button, a result area, and the subscription list |
 | `/ingest` | POST | Ingest the submitted URL, return the report as JSON |
+| `/feeds` | GET | List the subscriptions as JSON |
+| `/feeds` | POST | Add a subscription |
+| `/feeds/<url>` | PATCH | Edit a subscription's title or poll interval |
+| `/feeds/<url>` | DELETE | Remove a subscription (tombstone; articles are kept) |
 
-The page is a static HTML form plus a small script that posts to `/ingest` and renders
-the returned report. There is no framework, no build step, and no client-side
-dependency: `webapp.py` uses `http.server.ThreadingHTTPServer` from the standard
-library and `templates.py` holds the HTML.
+The page is a static HTML form plus a small script that talks to these JSON
+endpoints and renders the results. There is no framework, no build step, and no
+client-side dependency: `webapp.py` uses `http.server.ThreadingHTTPServer` from the
+standard library and `templates.py` holds the HTML.
 
-`/ingest` is a JSON endpoint, not a form post, so the page's script can show progress
-and the result without a full page reload. The CLI remains the scriptable path for
-automation.
+The JSON endpoints exist so the page's script can update one region of the page
+without a full reload — adding a subscription should not blank the page the operator
+is looking at. The CLI remains the scriptable path for automation.
+
+### Subscriptions in the page
+
+The page shows the subscription list below the URL form, with the controls to add,
+edit and remove each subscription.
+
+```
+┌──────────────────────────────────────────────┐
+│  Web Knowledge Ingest                        │
+│                                              │
+│  URL [______________________] [ 抓取 ]        │
+│                                              │
+│  ✓ 标题：Some article title                   │
+│    3 个要点已写入 agentmemory                 │
+├──────────────────────────────────────────────┤
+│  订阅 (3)                                    │
+│                                              │
+│  https://example.com/feed.xml      [编辑][删除]│
+│    30 min · config · 上次轮询 12:04 · 正常    │
+│                                              │
+│  https://blog.example.org/rss.xml   [编辑][删除]│
+│    60 min · web · 上次轮询 12:01 · 正常       │
+│                                              │
+│  https://slow.example.com/feed     [编辑][删除]│
+│    180 min · web · 失败 3 次 · 已禁用         │
+│                                              │
+│  + 添加订阅                                   │
+└──────────────────────────────────────────────┘
+```
+
+Each row shows the URL, the poll interval, where the subscription came from, when it
+was last polled, and its health. The health column is what makes the list useful
+rather than decorative: a feed that is silently failing looks identical to a feed
+that publishes nothing unless the two are distinguished.
+
+Editing opens a small form for the display title and the poll interval. The URL is
+not editable — it is the subscription's identity, so changing it means removing the
+subscription and adding the new one. The page says so rather than offering an edit
+that would silently do something else.
+
+Removing a subscription asks for confirmation, because it is the one destructive
+action on the page. The confirmation states plainly what does and does not happen:
+the subscription stops being polled, the articles already ingested keep their
+records, and nothing is deleted from agentmemory.
 
 ### What the report contains
 
@@ -550,7 +612,22 @@ hostname can resolve to a private address, and a redirect can lead to one. Follo
 the resolution check means the guard applies to what the connection actually reaches,
 not merely to what the operator typed.
 
-The cost of the second check is that a legitimate public URL whose DNS resolves to a
+**The resolved address must be the one actually connected to.** Checking the address
+that DNS returned is not enough if the HTTP client then resolves the name again —
+that is DNS rebinding, and it defeats a check that is otherwise correct. The fetcher
+must therefore pin the connection to the address it validated: resolve once, check
+the result, and connect to that specific address with the original hostname
+preserved for the `Host` header and for TLS certificate verification. A client that
+re-resolves on each connection cannot be guarded this way, and one that pins without
+preserving the hostname breaks TLS.
+
+The same applies to **redirects**. A response that redirects to a different host
+re-enters the whole check: the new host is resolved, the new address is validated,
+and the connection is pinned to it. A redirect chain is followed only while every
+hop passes. The redirect limit is small (three hops), which bounds the work an
+untrusted target can cause.
+
+The cost of these checks is that a legitimate public URL whose DNS resolves to a
 private address is rejected — for example a host inside a corporate network that
 resolves internally. That is the correct trade: the service must not be a path to
 the host's internal network, and an operator who needs such a URL has the feed path,
@@ -561,6 +638,12 @@ and are fetched without it. The web page is bound to loopback and the CLI requir
 local shell access, so the only person who can submit a manual URL is already
 positioned to reach those addresses directly — the check defends against a mistake,
 not against an attacker with local access.
+
+The residual risk is that the guard defends against a *mistake*, not against an
+attacker who can already run code on the host. An attacker with local access does
+not need the page — they can call the daemon directly. The guard's job is to stop the
+service from turning a mistyped or careless URL into a request to something it
+should not touch.
 
 ### Concurrency
 
@@ -734,11 +817,20 @@ default is `~/.agentmemory-web-ingest/state.db`.
 
 | Table | Columns | Purpose |
 |---|---|---|
-| `feeds` | `url` (PK), `title`, `etag`, `last_modified`, `last_polled_at`, `failures`, `disabled` | Feed polling state; conditional GET support |
+| `feeds` | `url` (PK), `title`, `poll_interval`, `etag`, `last_modified`, `last_polled_at`, `failures`, `disabled`, `source`, `removed` | The subscription list and its polling state |
 | `articles` | `canonical_url` (PK), `feed_url`, `title`, `slug`, `content_hash`, `ingested_at`, `status`, `memory_ids` (JSON), `error` | What was ingested and what it produced |
 
 Both tables hold **feed** articles only. Manually submitted URLs are not recorded here
 — see "Manual ingestion".
+
+The `feeds` table is the **authoritative subscription list**. It is not merely
+polling state: it is what the service subscribes to. See "Subscriptions".
+
+`source` records where a subscription came from — `config` for one imported from the
+configuration file, `web` for one added through the page. `removed` is a tombstone
+flag, set when a subscription is deleted; see "Subscriptions" for why it exists rather
+than the row being deleted outright. `poll_interval` holds a per-feed override of the
+global poll interval, and is null when the global value applies.
 
 `content_hash` is the SHA-256 of the extracted main text. When a poll sees an article
 whose hash is unchanged, it skips it without calling the LLM. When the hash changed, the
@@ -780,10 +872,123 @@ the CLI and the web page both report it directly. A queue would also make the re
 durable without making it *useful*, since the whole point is that the operator wants
 it done now.
 
+## Subscriptions
+
+The set of subscribed feeds is a **first-class, editable list**, maintained through
+the web page and stored in the `feeds` table. The scheduler polls exactly what the
+table says.
+
+### The store is the truth
+
+`feeds` is authoritative. The configuration file's `ingest.feeds` is an **import
+source**, not a competing definition of the subscription list. The distinction
+matters because the two would otherwise fight: a feed present in the file would
+reappear every time the service starts, and there would be no way to remove it.
+
+At startup, the configuration's feeds are **imported**:
+
+- A feed in the configuration that is **not in the table** is inserted, with
+  `source = 'config'`.
+- A feed already in the table — whether it came from the configuration or was added
+  through the page — is **left alone**. Its title, polling state and `source` are not
+  overwritten. An edit made through the page survives a restart.
+- A feed in the table that the configuration no longer lists is **not** removed.
+  Removing a subscription is an explicit act, performed through the page.
+
+The result is that the configuration can add subscriptions but cannot silently remove
+them, and an edit made through the page is never reverted by a restart. Changing the
+configuration file still works as an operation — add a feed there and it appears —
+but it is not a source of truth that overwrites.
+
+### The tombstone
+
+Deleting a subscription sets `removed = 1` on the row rather than deleting it.
+
+Without a tombstone, a subscription deleted through the page would come back on the
+next restart, because the configuration still lists it and the import would insert it
+as new. The tombstone makes the import skip it: a row marked `removed` is never
+re-inserted, and its removal survives restarts.
+
+Re-adding a feed that was deleted clears the tombstone and revives the row with its
+polling state intact — the same `ETag` and `Last-Modified`, so the first poll after
+re-adding is a conditional GET and returns 304 if nothing changed.
+
+The tombstone is a tombstone, not a graveyard: rows marked `removed` are excluded
+from every query the service makes, and the page does not list them. There is no
+undelete UI, because re-adding a feed from the page is the same operation.
+
+### Editing a subscription
+
+A subscription's URL is its identity — the primary key — so editing it means changing
+the URL, which is a **delete plus an add**. The page's edit form therefore changes
+the display title and the poll interval, not the URL. Changing the URL means removing
+the subscription and adding the new one.
+
+The display title is a convenience: the service fetches the feed's own title when it
+polls, but a title the operator sets by hand is kept, because the page is a list the
+operator reads and a machine-generated title is not always the one they want to see.
+
+A per-feed poll interval is supported, overriding the global
+`WEB_INGEST_FEED_POLL_INTERVAL`. A feed that publishes rarely does not need to be
+polled every thirty minutes, and a feed that publishes often does not need to wait.
+The override is stored on the row; a null value means "use the global interval".
+
+### Deleting a subscription
+
+Deleting a subscription stops the polling. It does **not** touch the `articles`
+table.
+
+The articles already ingested from that feed keep their records: canonical URL,
+content hash, slug and the ids of the memories they produced. This is what makes
+re-adding the feed safe. If the articles were deleted alongside the subscription,
+then re-adding it would re-fetch and re-distil every article, producing a second set
+of memories for content already in the store — because supersession on re-ingest
+depends on the slug being reused from the `articles` table, and that record is what
+was deleted.
+
+Keeping the records means that re-adding a feed resumes where it left off: articles
+whose content hash is unchanged are skipped without calling the LLM.
+
+Nothing is deleted from agentmemory. Removing ingested knowledge remains an operator
+action performed directly against agentmemory — the service never deletes memories.
+
+### Adding a subscription
+
+A subscription added through the page is stored with `source = 'web'` and
+`removed = 0`, and is polled on the next cycle.
+
+The URL is validated when it is added, not when it is first polled: the scheme must
+be `http` or `https`, the host must be present, and the URL must parse. Feed URLs
+are operator-supplied and trusted, so they are not subject to the private-address
+check that applies to manually ingested articles — a feed on an internal network is
+a legitimate thing to subscribe to.
+
+A feed that turns out to be unreachable is not rejected at add time. The service
+cannot know without fetching, and fetching at add time would make the page's
+response depend on a third party's availability. An unreachable feed follows the
+normal failure path: retried, and disabled after
+`WEB_INGEST_MAX_FEED_FAILURES` consecutive failures.
+
+### What the page shows
+
+The subscription list shows, per feed: the URL, the display title, the poll
+interval, the source, when it was last polled, how many consecutive failures it has,
+and whether it is disabled. A feed that has been failing is visible as such, so the
+operator can tell "not producing articles" apart from "not being polled".
+
+The list also shows a summary of the `articles` table: how many articles have been
+ingested, and how many failed. This is the same information `status` prints, so the
+page and the CLI do not drift apart.
+
 ## Scheduling
 
-- Feeds are polled on a fixed interval (`WEB_INGEST_FEED_POLL_INTERVAL`, default 30 minutes). Each
-  feed has its own interval and its own `ETag` / `Last-Modified` conditional GET.
+- The scheduler polls every subscription in the `feeds` table that is not removed and
+  not disabled.
+- A feed is polled on its own interval: the per-feed override if one is set, otherwise
+  `WEB_INGEST_FEED_POLL_INTERVAL` (default 30 minutes). Each feed has its own `ETag` /
+  `Last-Modified` conditional GET.
+- A subscription added through the page is polled on the next cycle, not immediately —
+  the scheduler's cycle boundary is the unit of work.
 - The scheduler handles feed articles only. Manual requests are not scheduled; they are
   executed by the CLI or the web page at the moment they are made.
 - The service processes at most `WEB_INGEST_MAX_ARTICLES_PER_CYCLE` (default 20) articles per
@@ -880,8 +1085,8 @@ there is never a question of which source wins for a given setting:
 | `LLM_API_KEY_FILE` | `llm.api_key_file` | — | Path to a file holding the distillation LLM key. |
 | `LLM_MODEL` | `llm.model` | — | Model id for the distillation LLM. |
 | `LLM_TIMEOUT` | `llm.timeout` | `120` | Per-request timeout for the distillation LLM, seconds. |
-| `WEB_INGEST_FEEDS` | `ingest.feeds` | — | Feed sources. See "Feed sources" below. |
-| `WEB_INGEST_FEED_POLL_INTERVAL` | `ingest.feed_poll_interval` | `1800` | Seconds between polls of each feed. |
+| `WEB_INGEST_FEEDS` | `ingest.feeds` | — | Feeds imported at startup. See "Feed sources" below. |
+| `WEB_INGEST_FEED_POLL_INTERVAL` | `ingest.feed_poll_interval` | `1800` | Seconds between polls of each feed. A per-feed override on the subscription takes precedence. |
 | `WEB_INGEST_DEDUP_THRESHOLD` | `ingest.dedup_threshold` | `0.7` | Within-article point similarity threshold. Must match agentmemory's. |
 | `WEB_INGEST_MIN_POINTS` | `ingest.min_points` | `1` | Minimum key points after dedup; below this the article is skipped. |
 | `WEB_INGEST_MAX_POINTS` | `ingest.max_points` | `8` | Maximum key points per article. |
@@ -958,6 +1163,12 @@ resolves the same way regardless of what happens to be on disk at the time. An
 element that is neither a URL nor a readable JSON file is a startup error naming the
 element.
 
+**These feeds are imported, not merged.** The list here is a source of new
+subscriptions, not the subscription list itself. At startup each element is added to
+the `feeds` table if it is not already there; existing rows are left untouched, and
+feeds removed from this list are not unsubscribed. The subscription list lives in the
+store and is edited through the web page. See "Subscriptions".
+
 ### State path resolution
 
 The state directory and the state file are configured separately, because the two are
@@ -1007,8 +1218,14 @@ Checks that apply: numeric settings are within their documented range
 (`dedup_threshold` in [0, 1], `min_points` >= 0, `max_points` >= `min_points`,
 timeouts and byte caps positive); the LLM settings `base_url`, `model` and a key are
 all present; the agentmemory secret is present; the state directory's parent is
-writable or creatable; and the feed list, if given, is non-empty and each element
-resolves.
+writable or creatable; and the imported feed list, if given, is non-empty and each
+element resolves.
+
+An empty subscription list is **not** a startup error. The list may legitimately be
+empty on a first run before any feed is added through the page, and the scheduler
+simply has nothing to poll. The same applies to a configuration that names no feeds
+at all.
+
 
 The agentmemory URL is checked for shape only (scheme, host). The service does not
 probe the daemon at startup beyond the authentication check described in
@@ -1080,8 +1297,25 @@ distillation. Assert the exact set of `tools/call` requests issued.
 cloud-metadata addresses are rejected; that a non-HTTP scheme is rejected; that a
 hostname resolving to a private address is rejected; and that a public address is
 accepted. The guard is pure, so these are plain function calls — no network, no
-server. The redirect case is covered by asserting that the resolved address is
-re-checked, not just the URL's host.
+server.
+
+**Integration — the URL guard against a live fetch.** These are the cases a unit
+test cannot cover, because they depend on what the HTTP client actually does:
+
+- **DNS rebinding.** A host that resolves to a public address on the first lookup
+  and to a private address on the second. The fetch must be rejected, and must not
+  have opened a connection to the private address. This is the test that pins the
+  connection to the validated address rather than letting the client re-resolve.
+- **Redirect to a blocked address.** A public URL that redirects to
+  `169.254.169.254`. The redirect must be rejected and the metadata endpoint must
+  not receive a request.
+- **Redirect to a public address.** A public URL that redirects to another public
+  URL. This must succeed, so that the redirect rules do not break legitimate sites.
+- **Redirect chain length.** A chain longer than three hops is refused.
+
+These run against a local fixture server that serves a public-looking hostname
+mapped to `127.0.0.1` in the test's resolver — the fixture stands in for the
+network, and the guard's behaviour is what is under test.
 
 **Unit — manual ingestion does not touch the store.** Run a manual ingestion against a
 stubbed pipeline and assert that the store records nothing — the `articles` table is
@@ -1092,6 +1326,26 @@ change that adds a queue table does not land silently.
 `/ingest`, and assert the JSON report has the documented shape. Assert that the
 server's socket is bound to loopback. Assert that a blocked URL returns a failure
 report naming the reason and issues no outbound request.
+
+**Unit — subscription import.** Assert that a feed in the configuration and absent
+from the table is inserted on startup; that a feed already in the table is not
+overwritten, so an edit made through the page survives a restart; and that a feed
+removed from the configuration is not unsubscribed. Assert that a tombstoned feed is
+not re-imported, and that re-adding it clears the tombstone and preserves the
+stored `ETag` and `Last-Modified`.
+
+**Unit — subscription CRUD.** Assert that adding a subscription rejects a
+non-HTTP(S) URL and a URL that does not parse; that adding a URL that already exists
+is idempotent rather than an error; that editing the display title and the poll
+interval does not affect the URL; and that removing a subscription sets the tombstone
+without touching the `articles` table. Assert that a per-feed poll interval
+overrides the global one, and that a null override falls back to the global.
+
+**Integration — the subscription endpoints.** Against a running server, exercise
+`GET /feeds`, `POST /feeds`, `PATCH /feeds/<url>` and `DELETE /feeds/<url>`, and
+assert each returns the documented JSON shape. Assert that `DELETE` followed by
+`GET /feeds` shows the subscription gone, and that a subsequent `POST` of the same
+URL revives it with its polling state intact.
 
 ## Open questions
 
