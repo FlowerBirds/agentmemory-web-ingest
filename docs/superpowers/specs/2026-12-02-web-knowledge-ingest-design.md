@@ -372,6 +372,38 @@ two entirely different ASCII prefixes leave the pair at 0.9259. Lengthening the 
 does not help either — the score was identical for fillers of 4, 8, 12, 16, 24, 32 and
 48 characters, because one ASCII token is negligible against hundreds of bigrams.
 
+### The tokeniser has two configurations, and the gate must work in both
+
+The measurements above were taken against agentmemory's real
+`jaccardSimilarity`. Re-reading the implementation shows that its CJK tokeniser has
+**two** configurations, not one: it adds jieba word segments *and* character bigram
+shingles when the optional `@node-rs/jieba` dependency is installed, and only the
+shingles when it is not (`src/state/cjk-segmenter.ts:128`, `src/state/schema.ts:99`).
+The dependency is an `optionalDependencies` entry, so which configuration is in effect
+depends on how that particular agentmemory installation was installed.
+
+The scores in the table are the jieba-installed ones. With jieba absent, the same
+pairs score lower — the CJK prefix pair drops from 0.9259 to 0.8182, and the CJK
+prefix-versus-no-prefix pair from 0.9423 to 0.8500.
+
+**The gate implements the bigram-only tokeniser.** The original's own comment records
+that the bigrams exist precisely so that near-identical strings still overlap "even
+when the optional segmenter deps fall back to whole-string tokenization" — the
+shingles are the stable subset, and which configuration an agentmemory installation
+runs is not something this service can observe or control.
+
+The direction of the difference is what makes this safe. Measured against
+agentmemory's real scores on realistic Chinese sibling key points, the bigram
+tokeniser scores **every** pair at or above the jieba tokeniser's score. So the gate
+is never more permissive than agentmemory: it destroys everything agentmemory would
+destroy, and possibly more. Being stricter is the acceptable direction — dropping a
+genuine point is visible and reported as `points_dropped`, whereas a sibling point
+silently destroyed inside agentmemory is not.
+
+The port is pinned by tests to this property rather than to a set of absolute
+numbers, because the numbers depend on a configuration the service cannot observe.
+
+
 **The prefix is therefore not a sufficient mechanism, and the design does not rely on
 one.** Its role is reduced to what it can actually do:
 

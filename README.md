@@ -13,15 +13,15 @@ Requires Python 3.11+. Published as a PyPI package named `agentmemory-web-ingest
 
 ## Status
 
-**Design approved, implementation not started.** The full design document is the
-contract for the implementation and lives at
+**Implemented.** The full design document is the contract the implementation follows and
+lives at
 [`docs/superpowers/specs/2026-12-02-web-knowledge-ingest-design.md`](docs/superpowers/specs/2026-12-02-web-knowledge-ingest-design.md).
 
-Read it before writing code — it records the measured findings that constrain the
+Read it before changing the code — it records the measured findings that constrain the
 design (in particular why key-point deduplication must run locally before writing, and
 why the source URL belongs in `concepts` rather than in `content`).
 
-## Planned shape
+## Shape
 
 ```
 feedreader -> fetcher -> extractor -> distiller -> dedupgate -> writer -> agentmemory
@@ -35,12 +35,13 @@ feedreader -> fetcher -> extractor -> distiller -> dedupgate -> writer -> agentm
 | `distiller` | Main text to a summary plus N key points, via an OpenAI-compatible LLM |
 | `dedupgate` | Pure, dependency-free: drops key points too similar to a sibling |
 | `jaccard` | Faithful port of agentmemory's `jaccardSimilarity`, including the CJK-bigram path |
-| `writer` | Writes memories over MCP (`mem::remember`) |
+| `writer` | Writes memories over MCP (`add_memory`) |
 | `store` | SQLite: the subscription list, plus ingested feed URLs, content hashes and memory ids |
 | `scheduler` | Polls the subscriptions on their intervals |
 | `pipeline` | Runs one article end to end: fetch → extract → distil → gate → write |
-| `webapp` | Loopback single-page server for submitting a URL by hand |
+| `webapp` | Single-page server for submitting a URL by hand and managing subscriptions |
 | `urlguard` | Rejects URLs pointing at private, loopback and link-local addresses |
+| `auth` | Token comparison, sessions and login rate limiting |
 | `config` | Environment and TOML parsing, merge, validation |
 | `cli` | `argparse` entry point |
 
@@ -50,6 +51,18 @@ because it is a direct port of another project's function and must be verifiable
 against it on its own.
 
 Runtime dependencies: `feedparser`, `trafilatura`, `httpx`.
+
+## Development
+
+```bash
+python -m venv .venv
+./.venv/Scripts/python -m pip install -e ".[dev]"
+./.venv/Scripts/python -m pytest
+```
+
+The suite runs without a running agentmemory; the end-to-end test in
+`tests/test_end_to_end.py` is skipped unless `AGENTMEMORY_URL` and
+`AGENTMEMORY_SECRET` are set.
 
 ## Command line
 

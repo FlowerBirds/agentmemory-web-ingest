@@ -199,7 +199,12 @@ def _cmd_config(args: argparse.Namespace) -> int:
 def _cmd_healthcheck(args: argparse.Namespace) -> int:
     import httpx
 
-    settings = _settings()
+    from agentmemory_web_ingest.config import load_agentmemory_settings
+
+    # Only the agentmemory settings matter here. Requiring an LLM key to
+    # report that the daemon is unreachable would make the healthcheck fail
+    # for a reason that has nothing to do with the check.
+    settings = load_agentmemory_settings()
     endpoint = f"{settings.agentmemory_url.rstrip('/')}/agentmemory/mcp"
 
     try:

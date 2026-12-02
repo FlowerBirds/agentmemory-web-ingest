@@ -246,6 +246,20 @@ def load_settings(environ: dict[str, str] | None = None) -> Settings:
 
     Raises ConfigError listing every problem found, not just the first.
     """
+    return _load(require_llm=True, environ=environ)
+
+
+def load_agentmemory_settings(environ: dict[str, str] | None = None) -> Settings:
+    """Resolve only the settings needed to reach agentmemory.
+
+    The healthcheck uses this: it must be able to report that agentmemory is
+    unreachable without also requiring an LLM key that has nothing to do with
+    the check.
+    """
+    return _load(require_llm=False, environ=environ)
+
+
+def _load(require_llm: bool, environ: dict[str, str] | None = None) -> Settings:
     if environ is not None:
         os.environ.update(environ)
 
@@ -314,12 +328,12 @@ def load_settings(environ: dict[str, str] | None = None) -> Settings:
         )
 
     llm_base_url = get_str("llm", "base_url", "")
-    if not llm_base_url:
+    if not llm_base_url and require_llm:
         errors.append("LLM_BASE_URL: is required")
     llm_model = get_str("llm", "model", "")
-    if not llm_model:
+    if not llm_model and require_llm:
         errors.append("LLM_MODEL: is required")
-    if llm_api_key is None:
+    if llm_api_key is None and require_llm:
         errors.append("LLM_API_KEY: is required (or set LLM_API_KEY_FILE)")
 
     feeds_value = get("ingest", "feeds", [])
@@ -415,7 +429,7 @@ def load_settings(environ: dict[str, str] | None = None) -> Settings:
         agentmemory_secret=agentmemory_secret,
         agentmemory_project=get_str("agentmemory", "project", DEFAULT_AGENTMEMORY_PROJECT),
         llm_base_url=llm_base_url,
-        llm_api_key=llm_api_key,
+        llm_api_key=llm_api_key or "",
         llm_model=llm_model,
         llm_timeout=llm_timeout,
         feeds=feeds,

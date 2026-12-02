@@ -72,6 +72,19 @@ def test_healthcheck_fails_when_agentmemory_is_unreachable(configured_env, monke
     assert exit_code == 1
 
 
+def test_healthcheck_does_not_require_the_llm_settings(monkeypatch, capsys):
+    """The check reports on agentmemory; an LLM key is irrelevant to it."""
+    monkeypatch.setenv("AGENTMEMORY_SECRET", "s")
+    monkeypatch.setenv("AGENTMEMORY_URL", "http://127.0.0.1:1")
+
+    exit_code = main(["healthcheck"])
+
+    # It fails because agentmemory is unreachable, not because the LLM key is
+    # missing.
+    assert exit_code == 1
+    assert "LLM" not in capsys.readouterr().err
+
+
 def test_an_invalid_configuration_exits_non_zero(monkeypatch, capsys):
     monkeypatch.setenv("AGENTMEMORY_SECRET", "s")
     monkeypatch.setenv("LLM_BASE_URL", "https://llm.example.com/v1")
