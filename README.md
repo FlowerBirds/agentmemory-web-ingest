@@ -98,10 +98,24 @@ subscription list:
 Built on `http.server` from the standard library: no framework, no build step, no new
 dependency.
 
-The server binds to loopback only, with no option to bind elsewhere. The service
-holds a write credential for the memory store and fetches URLs on request, so
-exposing the page on a network is a mistake the configuration should not make
-possible.
+### Authentication
+
+The page requires a token. There is no unauthenticated mode — the page writes
+memories and edits the subscription list, so access to it is access to the operator's
+knowledge base.
+
+```
+$ agentmemory-web-ingest web
+✓ listening on 127.0.0.1:8787
+✓ generated token at ~/.agentmemory-web-ingest/web-token (mode 0600)
+```
+
+If a token is not supplied, one is generated and written to the state directory with
+mode `0600`; read it to log in. To supply your own, use `WEB_INGEST_WEB_TOKEN` or
+`WEB_INGEST_WEB_TOKEN_FILE`. As with the other secrets, the token may not appear in
+the TOML configuration file.
+
+The server binds to loopback only, with no option to bind elsewhere.
 
 Manually submitted URLs are checked before any connection is made: loopback, private
 and link-local addresses are rejected, as are non-HTTP schemes. The check runs again

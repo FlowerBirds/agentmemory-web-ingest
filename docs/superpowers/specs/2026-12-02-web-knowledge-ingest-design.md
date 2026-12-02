@@ -86,6 +86,8 @@ service produces raw page data rather than distilled memories.
 | D14 | The store is the authoritative subscription list; the configuration file only imports into it | The subscription list must be editable at runtime and must survive a restart without being overwritten. If the configuration file were the definition of the list, a feed deleted through the page would come back on the next start, and there would be no way to remove a subscription. Making the store authoritative and the configuration an import source lets the page own the list while the configuration still works as a way to add feeds declaratively. |
 | D15 | Deleting a subscription tombstones the row instead of deleting it | Without a tombstone, a subscription deleted through the page would be re-imported at the next start, because the configuration still lists it. The tombstone is what makes a deletion durable. It is not a graveyard — removed rows are excluded from every query and have no undelete UI, because re-adding a feed from the page is the same operation. |
 | D16 | Deleting a subscription keeps the articles it produced | Re-adding a feed must not re-ingest articles already in the store. Supersession on re-ingest depends on the slug being reused from the `articles` table, so deleting those rows alongside the subscription would produce a second set of memories for content already ingested. Nothing is deleted from agentmemory either — removing ingested knowledge remains an operator action against agentmemory directly. |
+| D17 | The web page requires a token; there is no unauthenticated mode | The page is not a viewer — it writes memories and edits the subscription list, so a request to it is an action on the operator's knowledge base. Loopback binding is not enough protection on its own: a container that publishes the port makes the page reachable, and a tunnel or port-forward is exactly the kind of thing added without revisiting the threat model. Requiring a token makes the exposure deliberate rather than accidental. |
+| D18 | The web token is generated and stored with mode 0600 when not supplied | A token long enough to be unguessable is not something an operator should have to invent, and "always authenticated" must not degrade into "always authenticated with a token you made up". Generating one keeps the rule without adding a step that produces a weak token. The file is the operator's to read, and it lives in the state directory alongside the store. |
 
 ## Architecture
 
@@ -188,7 +190,7 @@ dependencies:** `pytest`, `pytest-asyncio`, `respx` (HTTP mocking).
 |---|---|
 | `run` | Start the scheduler loop (the daemon mode) |
 | `ingest <url>` | Ingest a single URL now, in the foreground, and print the report |
-| `web` | Start the web page on loopback |
+| `web` | Start the web page on loopback. Requires a token; generates one if none is supplied |
 | `feeds` | List the subscriptions — the CLI counterpart of the page's list |
 | `feeds add <url>` | Add a subscription |
 | `feeds remove <url>` | Remove a subscription |
@@ -488,20 +490,141 @@ keeps them from superseding each other inside agentmemory.
 
 ## The web page
 
-A single page served over loopback, for submitting a URL by hand and seeing the
-result. It is an alternative to `ingest <url>`, not a richer interface — it does the
-same thing.
+A single page served over loopback, for submitting a URL by hand, seeing the result,
+and managing the subscription list. It is an alternative to `ingest <url>`, not a
+richer interface — it does the same thing.
+
+### Authentication
+
+The page is **authenticated**. A token is required to start the server; there is no
+unauthenticated mode.
+
+The reason is that the page is not merely a viewer. It writes memories into
+agentmemory and edits the subscription list — a request to it is an action on the
+operator's knowledge base. Binding to loopback is not sufficient protection on its
+own: a container that publishes the port makes the page reachable from the network,
+and an SSH tunnel or a port forward is exactly the kind of thing that gets added
+without anyone revisiting the threat model. A token makes the page's exposure a
+deliberate decision rather than an accident of the deployment.
+
+**The token is required.** `web` refuses to start without one, exactly as the
+service refuses to start without `AGENTMEMORY_SECRET`. A service holding a write
+credential should not fall back to an open interface when a configuration is
+missing; the failure has to be loud at startup rather than silent in production.
+
+The token is supplied through the environment or a file, like the other secrets:
+
+| Setting | Environment | File | TOML |
+|---|---|---|---|
+| The web token | `WEB_INGEST_WEB_TOKEN` | `WEB_INGEST_WEB_TOKEN_FILE` | `web.token_file` |
+
+**The token may not appear in the TOML file.** `web.token` is rejected as an unknown
+key, for the same reason `[llm].api_key` is: the configuration file is meant to be
+safe to commit, to mount from a ConfigMap, and to read while debugging. A token is
+a credential.
+
+**The token is compared in constant time.** A plain `==` on a secret leaks its
+prefix through timing. The comparison uses `hmac.compare_digest`.
+
+**The token is stored in a file with restrictive permissions, and the service
+generates one when it is not provided.** A token long enough to be unguessable is
+not something an operator should have to invent. When `web` starts without a token,
+it generates a 32-byte random token, writes it to
+`<state_dir>/web-token` with mode `0600`, and prints the path. The operator reads it
+to log in. Generating one rather than refusing to start keeps the "always
+authenticated" rule without adding a step that produces a weak token.
+
+#### Logging in
+
+The page shows a login form. The operator pastes the token, submits it, and the
+server sets a session cookie.
+
+```
+┌────────────────────────────────┐
+│  Web Knowledge Ingest          │
+│                                │
+│  Token [____________________]  │
+│         [ 登录 ]                │
+│                                │
+│  令牌存于 <state_dir>/web-token │
+└────────────────────────────────┘
+```
+
+`POST /login` compares the submitted token against the configured one. On success
+it sets a session cookie and redirects to `/`; on failure it re-renders the login
+form with an error message.
+
+The session cookie is:
+
+- **`HttpOnly`** — page scripts cannot read it, so an injected script cannot steal
+  it.
+- **`SameSite=Strict`** — the browser does not attach it to cross-site requests,
+  which is the whole of the CSRF defence for a page with no cross-site interaction.
+  A request initiated by another site therefore arrives without the cookie and is
+  rejected as unauthenticated.
+- **`Secure`** when the page is served over HTTPS, and omitted when it is not —
+  a `Secure` cookie over plain HTTP is silently dropped by the browser, which would
+  make the page unusable in the common local case.
+- **Not `Path`-scoped beyond `/`**, and given a fixed short lifetime (default one
+  hour, configurable). The session is invalidated when the service restarts, because
+  the session store is in memory.
+
+#### Sessions
+
+Session state is held in memory in the server process, keyed by a random session id.
+Sessions are not persisted: a restart invalidates them, and the operator logs in
+again. Persisting them would put a credential on disk, and the token itself is
+already the credential.
+
+A session expires after a fixed idle timeout. Every authenticated request slides
+the expiry forward, so a page left open stays usable while it is being used, and an
+abandoned browser session does not live forever. Expired and unknown session ids
+are treated identically: the request is unauthenticated.
+
+**Every endpoint requires a session**, including the read-only ones. A page that
+lists the operator's subscriptions and lets them write to agentmemory is not
+worth protecting halfway.
+
+#### The login endpoint is the one thing that is not authenticated
+
+`POST /login` accepts a token, which means it is a guessing surface. It is
+protected by:
+
+- **Rate limiting.** Failed login attempts from one client are counted; after a
+  threshold the endpoint responds with a delay that grows with each further
+  failure. This slows an online guessing attack down enough that the token's
+  entropy matters. The token is 32 bytes of randomness, so it is not guessable in
+  any practical sense — the rate limit exists so that a misconfigured weak token
+  does not become a vulnerability.
+- **Constant-time comparison**, as above.
+- **No timing signal in the response.** A correct token and an incorrect one take
+  the same path and produce the same response shape; only the outcome differs.
+
+The login form is served by `GET /login` and by `GET /` when there is no valid
+session. The unauthenticated responses contain only the login form — no
+subscription data, no configuration, no error detail.
+
+#### What the page does not have
+
+There are no accounts, no per-user state and no permissions. There is one token
+and one operator. A multi-user model would need per-user ownership of
+subscriptions, an audit trail of who changed what, and a user store — none of which
+this service has any use for. The trust model is "whoever holds the token is the
+operator", which is the same model the CLI already has.
 
 ### What it serves
 
-| Route | Method | Purpose |
-|---|---|---|
-| `/` | GET | The page: a URL field, a submit button, a result area, and the subscription list |
-| `/ingest` | POST | Ingest the submitted URL, return the report as JSON |
-| `/feeds` | GET | List the subscriptions as JSON |
-| `/feeds` | POST | Add a subscription |
-| `/feeds/<url>` | PATCH | Edit a subscription's title or poll interval |
-| `/feeds/<url>` | DELETE | Remove a subscription (tombstone; articles are kept) |
+| Route | Method | Authentication | Purpose |
+|---|---|---|---|
+| `/login` | GET | none | The login form |
+| `/login` | POST | none | Exchange the token for a session cookie |
+| `/logout` | POST | session | Invalidate the session and clear the cookie |
+| `/` | GET | session | The page: a URL field, a submit button, a result area, and the subscription list |
+| `/ingest` | POST | session | Ingest the submitted URL, return the report as JSON |
+| `/feeds` | GET | session | List the subscriptions as JSON |
+| `/feeds` | POST | session | Add a subscription |
+| `/feeds/<url>` | PATCH | session | Edit a subscription's title or poll interval |
+| `/feeds/<url>` | DELETE | session | Remove a subscription (tombstone; articles are kept) |
 
 The page is a static HTML form plus a small script that talks to these JSON
 endpoints and renders the results. There is no framework, no build step, and no
@@ -510,7 +633,8 @@ standard library and `templates.py` holds the HTML.
 
 The JSON endpoints exist so the page's script can update one region of the page
 without a full reload — adding a subscription should not blank the page the operator
-is looking at. The CLI remains the scriptable path for automation.
+is looking at. The CLI remains the scriptable path for automation, and the CLI
+needs no token: it is already behind the shell's own access control.
 
 ### Subscriptions in the page
 
@@ -778,6 +902,19 @@ metadata endpoint, or any internal service. The page binds to loopback only, and
 manually submitted URLs are checked against private and loopback ranges before any
 connection is made — and again after resolution, so a hostname or a redirect cannot
 reach an address the guard rejected. See "The URL check".
+
+**The web page requires a token.** The page writes memories and edits the
+subscription list, so access to it is access to the operator's knowledge base. Loopback
+binding is not sufficient: a published container port, an SSH tunnel or a port
+forward all make it reachable, and each of those is added without anyone revisiting
+the threat model. A token makes the exposure a deliberate decision. The token is
+compared in constant time, the session cookie is `HttpOnly` and `SameSite=Strict`,
+and every endpoint requires a session. See "Authentication".
+
+The token is the page's only access control. There are no accounts and no per-user
+permissions, so the trust model is "whoever holds the token is the operator" — the
+same model the CLI already has, and the same one the shell's own access control
+provides. The page does not pretend to offer finer control than that.
 
 ## Failure handling
 
@@ -1051,6 +1188,7 @@ dir = "/var/lib/agentmemory-web-ingest"
 
 [web]
 port = 8787
+token_file = "/run/secrets/web_token"
 
 [logging]
 level = "INFO"
@@ -1099,6 +1237,8 @@ there is never a question of which source wins for a given setting:
 | `WEB_INGEST_STATE_DIR` | `state.dir` | `~/.agentmemory-web-ingest` | Directory holding the local state. Created on startup if absent. |
 | `WEB_INGEST_STATE_DB` | `state.db` | `state.db` inside the state directory | SQLite file name. Absolute paths override the state directory and are used as-is. |
 | `WEB_INGEST_WEB_PORT` | `web.port` | `8787` | Port for the web page. The server binds to loopback only; the port is configurable, the address is not. |
+| `WEB_INGEST_WEB_TOKEN` | — (environment only) | — | Bearer token for the web page. **Required** unless the service generates one. |
+| `WEB_INGEST_WEB_TOKEN_FILE` | `web.token_file` | — | Path to a file holding the web token. |
 | `LOG_LEVEL` | `logging.level` | `INFO` | Standard logging level. |
 | `WEB_INGEST_CONFIG` | — (environment only) | — | Path to the TOML configuration file. |
 
@@ -1120,8 +1260,9 @@ requirement that makes the prefix slug stable.
 
 ### Secrets
 
-Two settings are secret: `AGENTMEMORY_SECRET` (a full read/write credential on the
-memory store) and `LLM_API_KEY`. Each may be supplied in one of two ways:
+Three settings are secret: `AGENTMEMORY_SECRET` (a full read/write credential on the
+memory store), `LLM_API_KEY` and `WEB_INGEST_WEB_TOKEN`. Each may be supplied in one
+of two ways:
 
 - **In the environment**, as the variable itself.
 - **In a file**, named by the matching `*_FILE` variable, whose entire contents are
@@ -1135,19 +1276,22 @@ warning is logged naming the shadowed variable — the same precedence Docker's 
 `*_FILE` convention uses, and the safer default when a deployment sets both by
 accident.
 
-**The TOML file may not contain a secret value.** `[agentmemory].secret` and
-`[llm].api_key` are rejected as unknown keys, so a file carrying a plaintext
-credential fails at startup with a message naming the file and the key. The file may
-point at a secret file — `[llm].api_key_file = "/run/secrets/llm_key"` — because a
-path is not a secret. The distinction is deliberate: the configuration file is meant
-to be committed, mounted from a ConfigMap, or readable by anyone debugging the
-deployment, so it must be safe to read. Only the environment and the mounted secret
-files carry values that must not be.
+**The TOML file may not contain a secret value.** `[agentmemory].secret`,
+`[llm].api_key` and `[web].token` are rejected as unknown keys, so a file carrying a
+plaintext credential fails at startup with a message naming the file and the key. The
+file may point at a secret file — `[llm].api_key_file = "/run/secrets/llm_key"` —
+because a path is not a secret. The distinction is deliberate: the configuration file
+is meant to be committed, mounted from a ConfigMap, or readable by anyone debugging
+the deployment, so it must be safe to read. Only the environment and the mounted
+secret files carry values that must not be.
 
 A missing or unreadable secret file is a startup error naming the path. An empty one
 is also an error: a truncated Kubernetes secret mount produces an empty file, and
 treating that as "no key configured" would produce a confusing 401 from the LLM
 provider instead of a clear message.
+
+The web token has one additional property: it may be **generated** rather than
+supplied. See "Authentication".
 
 ### Feed sources
 
@@ -1347,6 +1491,36 @@ assert each returns the documented JSON shape. Assert that `DELETE` followed by
 `GET /feeds` shows the subscription gone, and that a subsequent `POST` of the same
 URL revives it with its polling state intact.
 
+**Unit — the web authentication.** Assert that every endpoint except `GET /login` and
+`POST /login` returns 401 without a valid session cookie. Assert that a correct
+token sets a session cookie with the `HttpOnly` and `SameSite=Strict` attributes,
+and that an incorrect token does not. Assert that the token comparison is constant
+time — asserted structurally, by asserting the implementation calls
+`hmac.compare_digest` rather than `==`, since a timing test is not reliable in CI.
+Assert that the session cookie is not issued with `Secure` when the page is served
+over plain HTTP, and is when it is served over HTTPS.
+
+**Unit — session lifecycle.** Assert that a session id is invalidated when the
+service restarts, that an expired session is rejected, that an unknown session id is
+rejected identically to an expired one, and that activity slides the expiry forward.
+
+**Integration — CSRF.** Assert that a request carrying a cross-site request is
+rejected: the session cookie is `SameSite=Strict`, so the browser does not attach it
+to a cross-site request, and the server rejects a state-changing request that
+arrives without a session. Assert that a request with a valid session but no
+`Origin` header matching the page is rejected for `POST`, `PATCH` and `DELETE` — the
+`SameSite` attribute is the primary defence, and the `Origin` check is the second.
+
+**Integration — login rate limiting.** Assert that repeated failed logins from one
+client produce a growing delay, and that a correct token submitted after the
+threshold still succeeds once the delay is served. Assert that the response for a
+correct and an incorrect token has the same shape, so the login endpoint does not
+report which was which beyond the outcome.
+
+**Unit — token generation.** Assert that a generated token is 32 bytes of
+cryptographic randomness, that the file it is written to has mode `0600`, and that
+a token supplied through the environment is used instead of generating one.
+
 ## Open questions
 
 - **Concurrency.** The service writes sequentially today. If write latency becomes the
@@ -1370,10 +1544,17 @@ URL revives it with its polling state intact.
   would prevent accidental double-submission without persisting anything. Whether
   that is worth the added state is not decided here.
 - **Web page in a container.** The page binds to loopback, which means a container
-  publishing it needs a port mapping to reach it, and any host that can reach that
-  port can submit URLs. The URL guard limits what those requests can reach, but the
-  page itself has no authentication. Whether to add one — a bearer token, or keeping
-  the page off by default in container deployments — is not decided here.
+  publishing it needs a port mapping to reach it. The token requirement (see
+  "Authentication") means a published port is not an open port, but the token still
+  has to reach the operator — whether by reading the generated file out of the
+  container, by mounting one as a secret, or by printing it in the logs is a
+  deployment decision the design does not make.
+- **HTTPS in front of the page.** The service serves plain HTTP and binds to
+  loopback, which is fine for a local page or a tunnel that terminates elsewhere.
+  A page exposed directly over a network would want TLS, which means either a
+  reverse proxy in front of it or the service terminating TLS itself. Neither is
+  designed here; the cookie's `Secure` attribute is already conditional on the
+  scheme so a proxy in front works without changing the service.
 - **agentmemory not yet reachable.** The service writes to agentmemory over HTTP and
   reads its configuration from the environment. In a container, agentmemory may not
   be listening yet when the service starts. The design does not probe the daemon at
