@@ -11,6 +11,7 @@ venv/
 
 # Tooling caches
 .pytest_cache/
+.pytest-tmp/
 .ruff_cache/
 .mypy_cache/
 .coverage

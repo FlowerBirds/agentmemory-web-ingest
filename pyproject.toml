@@ -37,6 +37,10 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+# The system temp directory is scanned by antivirus on Windows, which makes
+# pytest's per-test tmp_path directories cost seconds each. A local base
+# directory inside the project keeps the suite fast.
+addopts = "--basetemp=.pytest-tmp"
 
 [tool.ruff]
 line-length = 100
