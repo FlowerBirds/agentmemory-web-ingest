@@ -79,7 +79,7 @@ def test_the_bearer_token_is_sent():
 
     write_memory(
         base_url="http://127.0.0.1:3111",
-        secret="my-secret",
+        secret="test-token-value",
         project="web-knowledge",
         content="text",
         memory_type="fact",
@@ -87,7 +87,7 @@ def test_the_bearer_token_is_sent():
         timeout=30,
     )
 
-    assert route.calls[0].request.headers["authorization"] == "Bearer my-secret"
+    assert route.calls[0].request.headers["authorization"] == "Bearer test-token-value"
 
 
 @respx.mock

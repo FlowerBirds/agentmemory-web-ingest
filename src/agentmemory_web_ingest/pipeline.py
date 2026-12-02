@@ -107,3 +107,53 @@ def ingest_url(url: str, settings: Settings, pipeline: Pipeline) -> IngestReport
         return report
 
     return report
+
+
+class PipelineImpl:
+    """The real pipeline: network, LLM and agentmemory."""
+
+    def __init__(self, settings: Settings):
+        self.settings = settings
+
+    def fetch(self, url: str) -> str:
+        from agentmemory_web_ingest.fetcher import fetch_html
+
+        return fetch_html(
+            url,
+            max_bytes=self.settings.max_html_bytes,
+            timeout=self.settings.fetch_timeout,
+        )
+
+    def extract(self, html: str, url: str) -> Any:
+        from agentmemory_web_ingest.extractor import extract_article
+
+        return extract_article(html, url, min_text_chars=self.settings.min_text_chars)
+
+    def distil(self, text: str) -> Any:
+        from agentmemory_web_ingest.distiller import distil
+
+        return distil(
+            text,
+            base_url=self.settings.llm_base_url,
+            api_key=self.settings.llm_api_key,
+            model=self.settings.llm_model,
+            timeout=self.settings.llm_timeout,
+        )
+
+    def write(self, content: str, memory_type: str, concepts: list[str]) -> str:
+        from agentmemory_web_ingest.writer import write_memory
+
+        result = write_memory(
+            base_url=self.settings.agentmemory_url,
+            secret=self.settings.agentmemory_secret,
+            project=self.settings.agentmemory_project,
+            content=content,
+            memory_type=memory_type,
+            concepts=concepts,
+            timeout=self.settings.fetch_timeout,
+        )
+        return result.memory_id
+
+    def ingest(self, url: str, slug: str | None = None) -> IngestReport:
+        """Ingest one article. Manual ingestion records nothing in the store."""
+        return ingest_url(url, self.settings, self)

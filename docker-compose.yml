@@ -1,0 +1,24 @@
+services:
+  web-ingest:
+    build: .
+    image: agentmemory-web-ingest
+    restart: unless-stopped
+    ports:
+      # Bound to loopback on the host: the page requires a token, but there is
+      # no reason to publish it beyond the machine that runs it.
+      - "127.0.0.1:8787:8787"
+    environment:
+      AGENTMEMORY_URL: ${AGENTMEMORY_URL:?set AGENTMEMORY_URL}
+      AGENTMEMORY_PROJECT: ${AGENTMEMORY_PROJECT:-web-knowledge}
+      LLM_BASE_URL: ${LLM_BASE_URL:?set LLM_BASE_URL}
+      LLM_MODEL: ${LLM_MODEL:?set LLM_MODEL}
+    env_file:
+      # Secrets live here, not in the environment block above: a file mounted
+      # into the container keeps them out of `docker inspect`.
+      - secrets.env
+    volumes:
+      - web-ingest-state:/var/lib/agentmemory-web-ingest
+    command: ["run", "--with-web"]
+
+volumes:
+  web-ingest-state:

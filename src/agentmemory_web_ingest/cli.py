@@ -1,55 +1,260 @@
-"""Command-line entry point.
-
-The argument structure is fixed by the design; the command implementations are
-built module by module. Each command that is not yet implemented exits with a
-clear message rather than silently doing nothing.
-"""
+"""Command-line entry point."""
 
 from __future__ import annotations
 
 import argparse
+import json
+import logging
+import os
 import sys
+from typing import Any
 
 from agentmemory_web_ingest import __version__
+from agentmemory_web_ingest.config import ConfigError, Settings, load_settings
+
+REDACTED = "<redacted>"
 
 
-def _not_implemented(name: str) -> int:
-    print(f"`{name}` is not implemented yet.", file=sys.stderr)
-    return 2
+def _settings() -> Settings:
+    return load_settings()
+
+
+def _configure_logging(settings: Settings) -> None:
+    logging.basicConfig(
+        level=getattr(logging, settings.log_level, logging.INFO),
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+
+
+def _store(settings: Settings):
+    from agentmemory_web_ingest.store import Store
+
+    return Store(settings.state_db)
+
+
+def _pipeline(settings: Settings):
+    from agentmemory_web_ingest.pipeline import PipelineImpl
+
+    return PipelineImpl(settings)
+
+
+def _origin(env_name: str) -> str:
+    return "environment" if env_name in os.environ else "default"
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
-    return _not_implemented("run")
+    from agentmemory_web_ingest.scheduler import Scheduler
+
+    settings = _settings()
+    _configure_logging(settings)
+
+    with _store(settings) as store:
+        scheduler = Scheduler(settings, store, _pipeline(settings), feeds=settings.feeds)
+        scheduler.import_configured_feeds()
+
+        if args.with_web:
+            from agentmemory_web_ingest.webapp import WebApp
+
+            web = WebApp(
+                token=settings.web_token or "",
+                host=settings.web_host,
+                port=settings.web_port,
+                pipeline=_pipeline(settings),
+                store=store,
+            )
+            web.start_background()
+            print(f"web page listening on {settings.web_host}:{web.port}")
+
+        scheduler.run_forever()
+    return 0
 
 
 def _cmd_ingest(args: argparse.Namespace) -> int:
-    return _not_implemented("ingest")
+    settings = _settings()
+    _configure_logging(settings)
+
+    report = _pipeline(settings).ingest(args.url)
+    print(json.dumps(_report_to_dict(report), ensure_ascii=False, indent=2))
+    return 0 if report.status == "ok" else 1
 
 
 def _cmd_web(args: argparse.Namespace) -> int:
-    return _not_implemented("web")
+    from agentmemory_web_ingest.webapp import WebApp
+
+    settings = _settings()
+    _configure_logging(settings)
+
+    token = settings.web_token
+    if not token:
+        print(
+            "WEB_INGEST_WEB_TOKEN is required (or WEB_INGEST_WEB_TOKEN_FILE)",
+            file=sys.stderr,
+        )
+        return 2
+
+    with _store(settings) as store:
+        web = WebApp(
+            token=token,
+            host=settings.web_host,
+            port=settings.web_port,
+            pipeline=_pipeline(settings),
+            store=store,
+        )
+        print(f"web page listening on {settings.web_host}:{settings.web_port}")
+        web.serve_forever()
+    return 0
 
 
 def _cmd_feeds(args: argparse.Namespace) -> int:
-    return _not_implemented("feeds")
+    settings = _settings()
+    _configure_logging(settings)
+
+    with _store(settings) as store:
+        if args.feeds_command == "list":
+            for feed in store.list_all_feeds():
+                print(f"{feed['url']}\t{feed['title'] or ''}\t{feed['source']}")
+            return 0
+
+        if args.feeds_command == "add":
+            store.add_feed(args.url, source="web")
+            print(f"added {args.url}")
+            return 0
+
+        if args.feeds_command == "remove":
+            store.remove_feed(args.url)
+            print(f"removed {args.url}")
+            return 0
+
+    return 2
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
-    return _not_implemented("status")
+    settings = _settings()
+    _configure_logging(settings)
+
+    with _store(settings) as store:
+        counts = store.article_counts()
+        feeds = store.list_all_feeds()
+        print(f"subscriptions: {len(feeds)}")
+        print(f"articles: {counts['total']} ({counts['ok']} ok, {counts['failed']} failed)")
+    return 0
+
+
+def _describe(settings: Settings) -> list[tuple[str, str, str]]:
+    """The settings, their values and where each came from."""
+    return [
+        ("AGENTMEMORY_URL", settings.agentmemory_url, _origin("AGENTMEMORY_URL")),
+        ("AGENTMEMORY_SECRET", REDACTED, _origin("AGENTMEMORY_SECRET")),
+        (
+            "AGENTMEMORY_PROJECT",
+            settings.agentmemory_project,
+            _origin("AGENTMEMORY_PROJECT"),
+        ),
+        ("LLM_BASE_URL", settings.llm_base_url, _origin("LLM_BASE_URL")),
+        ("LLM_API_KEY", REDACTED, _origin("LLM_API_KEY")),
+        ("LLM_MODEL", settings.llm_model, _origin("LLM_MODEL")),
+        ("LLM_TIMEOUT", str(settings.llm_timeout), _origin("LLM_TIMEOUT")),
+        (
+            "WEB_INGEST_FEEDS",
+            ", ".join(settings.feeds) or "-",
+            _origin("WEB_INGEST_FEEDS"),
+        ),
+        (
+            "WEB_INGEST_DEDUP_THRESHOLD",
+            str(settings.dedup_threshold),
+            _origin("WEB_INGEST_DEDUP_THRESHOLD"),
+        ),
+        (
+            "WEB_INGEST_MIN_POINTS",
+            str(settings.min_points),
+            _origin("WEB_INGEST_MIN_POINTS"),
+        ),
+        (
+            "WEB_INGEST_MAX_POINTS",
+            str(settings.max_points),
+            _origin("WEB_INGEST_MAX_POINTS"),
+        ),
+        ("WEB_INGEST_STATE_DIR", settings.state_dir, _origin("WEB_INGEST_STATE_DIR")),
+        ("WEB_INGEST_STATE_DB", settings.state_db, _origin("WEB_INGEST_STATE_DB")),
+        ("WEB_INGEST_WEB_HOST", settings.web_host, _origin("WEB_INGEST_WEB_HOST")),
+        ("WEB_INGEST_WEB_PORT", str(settings.web_port), _origin("WEB_INGEST_WEB_PORT")),
+        (
+            "WEB_INGEST_WEB_TOKEN",
+            REDACTED if settings.web_token else "-",
+            _origin("WEB_INGEST_WEB_TOKEN"),
+        ),
+        ("LOG_LEVEL", settings.log_level, _origin("LOG_LEVEL")),
+    ]
 
 
 def _cmd_config(args: argparse.Namespace) -> int:
-    return _not_implemented("config")
+    settings = _settings()
+
+    print(f"{'setting':<32} {'value':<40} origin")
+    for name, value, origin in _describe(settings):
+        print(f"{name:<32} {value:<40} {origin}")
+    return 0
 
 
 def _cmd_healthcheck(args: argparse.Namespace) -> int:
-    return _not_implemented("healthcheck")
+    import httpx
+
+    settings = _settings()
+    endpoint = f"{settings.agentmemory_url.rstrip('/')}/agentmemory/mcp"
+
+    try:
+        response = httpx.post(
+            endpoint,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "add_memory", "arguments": {"content": "healthcheck"}},
+            },
+            headers={
+                "Authorization": f"Bearer {settings.agentmemory_secret}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+            timeout=10,
+        )
+    except httpx.HTTPError as exc:
+        print(
+            f"agentmemory is unreachable at {settings.agentmemory_url}: {exc}",
+            file=sys.stderr,
+        )
+        return 1
+
+    if response.status_code == 401:
+        print("agentmemory rejected the credentials", file=sys.stderr)
+        return 1
+    if response.status_code >= 400:
+        print(f"agentmemory returned HTTP {response.status_code}", file=sys.stderr)
+        return 1
+
+    print("ok")
+    return 0
+
+
+def _report_to_dict(report: Any) -> dict[str, Any]:
+    return {
+        "url": report.url,
+        "title": report.title,
+        "status": report.status,
+        "summary_written": report.summary_written,
+        "points_written": report.points_written,
+        "points_dropped": report.points_dropped,
+        "memory_ids": report.memory_ids,
+        "error": report.error,
+    }
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="agentmemory-web-ingest",
-        description="Crawl articles, distil them with an LLM, write them into agentmemory.",
+        description=(
+            "Crawl articles, distil them with an LLM, write them into agentmemory."
+        ),
     )
     parser.add_argument("--version", action="version", version=__version__)
 
@@ -102,7 +307,14 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    return args.func(args)
+
+    try:
+        return args.func(args)
+    except ConfigError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 130
 
 
 if __name__ == "__main__":
