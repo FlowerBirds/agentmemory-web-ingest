@@ -1,0 +1,101 @@
+name: ci
+
+# Runs on every push and pull request. The release workflow only runs on a
+# tag, so without this the tests would not run on ordinary changes.
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install --editable ".[dev]"
+
+      - name: Run the tests
+        run: python -m pytest -q
+
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip ruff
+          python -m pip install --editable .
+
+      - name: Ruff
+        run: python -m ruff check src tests
+
+  build:
+    name: Build the image
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build the image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: agentmemory-web-ingest:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Check the image runs
+        run: |
+          set -euo pipefail
+          # The entry point must work inside the image. `--version` needs no
+          # configuration, so it exercises the install and the console script
+          # without needing a daemon or a secret.
+          docker run --rm agentmemory-web-ingest:ci --version
+
+      - name: Check the image runs as a non-root user
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint id agentmemory-web-ingest:ci

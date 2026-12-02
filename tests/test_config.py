@@ -4,7 +4,6 @@ import pytest
 
 from agentmemory_web_ingest.config import (
     ConfigError,
-    Settings,
     load_settings,
     resolve_state_db_path,
 )

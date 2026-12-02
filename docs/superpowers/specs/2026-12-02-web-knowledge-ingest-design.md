@@ -38,6 +38,27 @@ agentmemory" will type.
 `ingest`). It deliberately avoids `scraper` and `crawler`, which would suggest the
 service produces raw page data rather than distilled memories.
 
+### Release
+
+A version tag drives the release. The tag is the version: pushing `v0.2.0` publishes
+agentmemory-web-ingest 0.2.0. The tag must match the version in `pyproject.toml`, and
+the workflow fails if they disagree — a mismatch would publish a package whose name
+says one version and whose contents say another.
+
+A release produces:
+
+- A wheel and an sdist, attached to a GitHub Release.
+- A container image pushed to GHCR as `ghcr.io/<owner>/agentmemory-web-ingest`, tagged
+  with the version, the major.minor, and `latest`.
+
+The distributions are **not** published to PyPI. The wheel is a release asset, so
+installing it means downloading it from the release page rather than `pip install`.
+That keeps the release free of a PyPI API token, and the name is not claimed on PyPI
+until it is actually published there.
+
+**Licence:** Apache-2.0, matching agentmemory. The `LICENSE` file is shipped inside
+the distributions.
+
 ## Scope
 
 ### In scope

@@ -277,6 +277,33 @@ docker run -v web-ingest-state:/var/lib/agentmemory-web-ingest \
   -e WEB_INGEST_STATE_DIR=/var/lib/agentmemory-web-ingest ...
 ```
 
+## Releasing
+
+Pushing a version tag builds the distributions, builds and pushes the image, and
+creates a GitHub Release with the wheel and sdist attached:
+
+```bash
+# The tag is the version. It must match the version in pyproject.toml —
+# the workflow fails if they disagree.
+sed -i 's/^version = ".*"/version = "0.2.0"/' pyproject.toml
+git add pyproject.toml
+git commit -m "Release 0.2.0"
+git tag v0.2.0
+git push origin main --tags
+```
+
+What that produces:
+
+- `agentmemory_web_ingest-0.2.0-py3-none-any.whl` and the sdist, attached to
+  the GitHub Release
+- `ghcr.io/flowerbirds/agentmemory-web-ingest:0.2.0`, `:0.2` and `:latest`
+
+No secrets are needed: the image is pushed with the automatic `GITHUB_TOKEN` and
+the release is created with the same token.
+
+The `ci` workflow runs on every push and pull request — the tests on Python 3.11
+and 3.12, the lint, and a build of the image. It does not push anything.
+
 ## Licence
 
-TBD
+Apache-2.0. See [LICENSE](LICENSE).

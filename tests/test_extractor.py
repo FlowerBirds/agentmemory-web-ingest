@@ -1,3 +1,5 @@
+import dataclasses
+
 import pytest
 
 from agentmemory_web_ingest.extractor import (
@@ -58,7 +60,8 @@ def test_the_canonical_url_falls_back_to_the_requested_one():
 
 
 def test_extraction_is_frozen():
+    """A frozen dataclass: the pipeline cannot mutate a title after extraction."""
     result = extract_article(HTML, "https://example.com/post", min_text_chars=100)
 
-    with pytest.raises(Exception):
+    with pytest.raises(dataclasses.FrozenInstanceError):
         result.title = "changed"

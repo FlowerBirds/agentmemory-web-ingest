@@ -20,8 +20,9 @@ RUN python -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
 
 # The package is installed from pyproject.toml, so the image and a local
-# `pip install -e .` resolve the same dependency set.
-COPY pyproject.toml README.md /tmp/
+# `pip install -e .` resolve the same dependency set. LICENSE is copied
+# because pyproject.toml declares it as a license file.
+COPY pyproject.toml README.md LICENSE /tmp/
 COPY src/ /tmp/src/
 RUN pip install --no-cache-dir /tmp
 

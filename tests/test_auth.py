@@ -1,8 +1,6 @@
 import inspect
 import time
 
-import pytest
-
 from agentmemory_web_ingest.auth import (
     LoginLimiter,
     SessionStore,

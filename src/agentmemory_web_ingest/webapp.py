@@ -73,7 +73,7 @@ class WebApp:
             self._server.shutdown()
             self._server.server_close()
 
-    def test_client(self) -> "TestClient":
+    def test_client(self) -> TestClient:
         """A client bound to this app, for tests."""
         port = self.start_background()
         return TestClient(f"http://127.0.0.1:{port}")
@@ -391,7 +391,7 @@ class TestClient:
     def delete(self, path: str, **kwargs: Any):
         return self._request("DELETE", path, **kwargs)
 
-    def __enter__(self) -> "TestClient":
+    def __enter__(self) -> TestClient:
         return self
 
     def __exit__(self, *exc_info: object) -> None:

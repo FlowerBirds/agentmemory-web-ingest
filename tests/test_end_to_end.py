@@ -2,15 +2,31 @@
 
 Skipped unless AGENTMEMORY_URL and AGENTMEMORY_SECRET are set, so the suite
 still passes without a daemon.
+
+The article is served through respx rather than fetched from the internet, so
+the test does not depend on a live page. Everything downstream of the fetch is
+real: trafilatura extracts, the LLM distils, the dedup gate filters, and
+agentmemory stores and supersedes.
 """
 
 import os
 
 import pytest
+import respx
 
 pytestmark = pytest.mark.skipif(
     not (os.environ.get("AGENTMEMORY_URL") and os.environ.get("AGENTMEMORY_SECRET")),
     reason="AGENTMEMORY_URL and AGENTMEMORY_SECRET must be set",
+)
+
+ARTICLE_URL = "https://example.com/retrieval-engineering"
+
+ARTICLE_HTML = (
+    "<html><head><title>Retrieval Engineering</title></head><body><article>"
+    + "<p>" + ("Chunking strategy matters more than chunk size. " * 60) + "</p>"
+    + "<p>" + ("The reranker sees the whole query, not just the chunk. " * 60) + "</p>"
+    + "<p>" + ("Hybrid search beats either retriever working alone. " * 60) + "</p>"
+    + "</article></body></html>"
 )
 
 
@@ -21,6 +37,7 @@ def settings():
     return load_settings()
 
 
+@respx.mock
 def test_key_points_survive_as_separate_latest_memories(settings):
     """The regression the whole design exists to prevent.
 
@@ -32,17 +49,16 @@ def test_key_points_survive_as_separate_latest_memories(settings):
 
     from agentmemory_web_ingest.pipeline import PipelineImpl
 
-    pipeline = PipelineImpl(settings)
-
-    html = (
-        "<html><head><title>Retrieval Engineering</title></head><body><article>"
-        + "<p>" + ("Chunking strategy matters more than chunk size. " * 60) + "</p>"
-        + "<p>" + ("The reranker sees the whole query, not just the chunk. " * 60) + "</p>"
-        + "<p>" + ("Hybrid search beats either retriever working alone. " * 60) + "</p>"
-        + "</article></body></html>"
+    respx.get(ARTICLE_URL).mock(
+        return_value=httpx.Response(
+            200,
+            headers={"content-type": "text/html; charset=utf-8"},
+            text=ARTICLE_HTML,
+        )
     )
 
-    report = pipeline.ingest("https://example.com/retrieval-engineering")
+    pipeline = PipelineImpl(settings)
+    report = pipeline.ingest(ARTICLE_URL)
 
     assert report.status == "ok", report.error
     assert report.points_written >= 2
