@@ -43,15 +43,17 @@ service produces raw page data rather than distilled memories.
 ### In scope
 
 - RSS/Atom feed polling (the primary input).
-- Ad-hoc single-URL ingestion (a URL the operator discovered by hand).
+- Ad-hoc single-URL ingestion (a URL the operator discovered by hand), requested
+  through the CLI or the web page.
 - LLM distillation of an article into one summary memory plus N key-point memories.
 - Writing those memories to agentmemory over MCP JSON-RPC.
 - Local deduplication of key points before writing, so that one article's points never
   supersede each other.
-- Idempotent re-crawl: re-ingesting a changed article updates the previous memories
-  instead of duplicating them.
+- Idempotent re-crawl: re-ingesting a changed feed article updates the previous
+  memories instead of duplicating them.
 - A local store recording what has been ingested, so a feed poll can skip unchanged
   articles.
+- A minimal local web page for requesting a single URL by hand.
 
 ### Out of scope
 
@@ -59,6 +61,9 @@ service produces raw page data rather than distilled memories.
 - Search-result discovery.
 - Any modification to the agentmemory repository. The service is a client.
 - Prompt injection defence beyond the stated trust model (see "Security and trust").
+- Multi-user features on the web page: no accounts, no per-user state, no history. The
+  page is a single-operator tool bound to loopback.
+- Persisting manually submitted URLs. See "Manual ingestion".
 
 ## Decisions
 
@@ -74,6 +79,9 @@ service produces raw page data rather than distilled memories.
 | D8 | The LLM is used for distillation only | agentmemory already owns summarisation and consolidation for its own observations. Two LLM pipelines over the same corpus produce conflicting abstractions. |
 | D9 | Configuration comes from environment variables and an optional TOML file; the file may not hold secrets | A container's configuration is assembled from several places — a mounted config file, one environment variable per secret, a volume for the state. A TOML file is the right home for a deployment's shape; the environment is the right home for what differs per process and for secret injection. Secrets are excluded from the file so it stays safe to commit, mount from a ConfigMap, or read while debugging. Parsed with `tomllib`, which is stdlib from 3.11 — no new dependency. |
 | D10 | The state directory is configured separately from the state file | A container needs exactly one volume mounted. Separating the directory from the file name means one volume covers the database and anything added later, while a developer can still point a single variable at an exact path. |
+| D11 | Manually submitted URLs are not persisted | The operator has the URL in hand and wants it ingested now; the content ends up in agentmemory, which is the durable store. A local record of the request would be a second, redundant copy that no one reads. The consequence is accepted deliberately: submitting the same URL twice writes two memory sets, and the second does not supersede the first, because the slug is re-derived from the title each time rather than reused from the store. Feed articles keep the full local record, because for them the store is what makes an unchanged article skippable. |
+| D12 | The web page is a single page served over loopback, with no framework beyond the standard library | The page has one input and one result. A framework would add a dependency and a build step to a service whose point is that it is a small producer. `http.server` with `ThreadingHTTPServer` is enough. The cost is that the HTML is assembled by string formatting, which is acceptable at this size and is contained in one module. |
+| D13 | The web page refuses to fetch private and loopback addresses | The page accepts a URL typed by a human, and the service runs on a host with a reachable agentmemory daemon and a secret. Without a check, the page would let a request reach `127.0.0.1:3111`, the cloud metadata endpoint, or the container's own network — turning the service into a proxy for the host's internal services. The check applies to manual ingestion only; feed URLs are operator-configured and trusted. |
 
 ## Architecture
 
@@ -89,14 +97,14 @@ service produces raw page data rather than distilled memories.
                  │  6. writer       MCP JSON-RPC → agentmemory│
                  │  7. store        SQLite: seen URLs, hashes│
                  └──────────────────────────────────────────┘
-                                       │ HTTP (JSON-RPC)
-                                       ▼
-                    ┌──────────────────────────────────┐
-                    │ agentmemory (127.0.0.1:3111)       │
-                    │   POST /agentmemory/mcp            │
-                    │   tools/call → mem::remember       │
-                    │   → BM25 + vector index + graph    │
-                    └──────────────────────────────────┘
+                     ▲                    │ HTTP (JSON-RPC)
+                     │                    ▼
+       ┌─────────────┴──────────┐  ┌──────────────────────────────────┐
+       │  web page (loopback)   │  │ agentmemory (127.0.0.1:3111)       │
+       │  GET  /                │  │   POST /agentmemory/mcp            │
+       │  POST /ingest          │  │   tools/call → mem::remember       │
+       └────────────────────────┘  │   → BM25 + vector index + graph    │
+                                  └──────────────────────────────────┘
 ```
 
 Each stage is a separate module with a single responsibility and a typed interface.
@@ -114,11 +122,22 @@ only stateful component is the store.
 | `dedupgate` | `Distillation` → filtered `Distillation`; drops points too similar to a sibling | none (pure) |
 | `writer` | `Distillation` → agentmemory memory writes | MCP client |
 | `store` | SQLite: which URLs were ingested, content hash, ingest timestamp | disk |
-| `scheduler` | Poll feeds on an interval; pick up ad-hoc URL requests | feedreader, store |
+| `scheduler` | Poll feeds on an interval | feedreader, store |
+| `pipeline` | Runs one article through fetch → extract → distil → gate → write; returns a report | fetcher, extractor, distiller, dedupgate, writer |
+| `webapp` | Serves the single-page UI over loopback; accepts a URL and returns the report | pipeline |
+| `urlguard` | Rejects URLs pointing at private, loopback and link-local addresses | none (pure) |
 
 The `dedupgate` is deliberately pure and dependency-free: it is the one place where a
 silent correctness bug would corrupt the corpus, so it must be unit-testable without
 network, LLM or agentmemory.
+
+`pipeline` is separated from `scheduler` and `webapp` so that both entry points run
+the identical sequence. The scheduler decides *what* to ingest and when; the web page
+decides *what* to ingest and asks for it now. Neither owns the steps themselves, so
+a change to the ingestion sequence cannot land in one path and miss the other.
+
+`urlguard` is pure and dependency-free for the same reason as `dedupgate`: it is a
+correctness boundary, and it must be testable without a network.
 
 ### Python project layout
 
@@ -138,9 +157,13 @@ agentmemory-web-ingest/
 │       ├── distiller.py
 │       ├── dedupgate.py       # pure; no I/O imports
 │       ├── jaccard.py         # faithful port of agentmemory's jaccardSimilarity
+│       ├── urlguard.py        # pure; rejects private/loopback targets
+│       ├── pipeline.py        # one article end to end
 │       ├── writer.py          # MCP JSON-RPC client
 │       ├── store.py           # SQLite
-│       └── scheduler.py
+│       ├── scheduler.py
+│       ├── webapp.py          # loopback single-page server
+│       └── templates.py       # the page's HTML
 └── tests/
 ```
 
@@ -161,23 +184,25 @@ dependencies:** `pytest`, `pytest-asyncio`, `respx` (HTTP mocking).
 |---|---|
 | `run` | Start the scheduler loop (the daemon mode) |
 | `ingest <url>` | Ingest a single URL now, in the foreground, and print the report |
+| `web` | Start the web page on loopback |
 | `status` | Print the store's contents: feeds, articles ingested, failures |
 | `config` | Print the resolved configuration with secrets redacted, and where each value came from |
 
 `ingest` is the manual path for "a URL I found by hand". `run` is the scheduled path for
-feeds. `config` exists because a container's configuration is assembled from several
-places — a mounted config file, an environment variable per secret, a volume mount for
-the state — and an operator needs to see what the process actually resolved without
-reading every source. It prints each setting's value and its origin (`environment`,
-`file: /etc/.../config.toml`, or `default`), with secret values replaced by a
-placeholder.
+feeds. `web` serves the same manual path as a page. `config` exists because a
+container's configuration is assembled from several places — a mounted config file, an
+environment variable per secret, a volume mount for the state — and an operator needs
+to see what the process actually resolved without reading every source. It prints each
+setting's value and its origin (`environment`, `file: /etc/.../config.toml`, or
+`default`), with secret values replaced by a placeholder.
 
 ## Data flow
 
 ### Per-article ingestion
 
 1. **Select.** The scheduler produces a list of `FeedEntry` objects to process: new feed
-   items (GUID unseen in the store) plus any ad-hoc URLs queued for manual ingestion.
+   items (GUID unseen in the store). Manual requests come from the CLI or the web page
+   and bypass this step entirely — they name their own single URL.
 2. **Fetch.** `fetcher` GETs the entry link. Rejects non-HTML content types and bodies
    above `WEB_INGEST_MAX_HTML_BYTES` (default 5 MB). Retries transient failures with backoff;
    permanent failures (404, 410, 403) are recorded and skipped.
@@ -414,6 +439,141 @@ supersession. If the store has no record (for example after the store was wiped)
 slug is re-derived from the title and the consequence is a possible duplicate, which the
 operator can detect through the store's duplicate report.
 
+Manual submissions have no store record, so their slug is always re-derived from the
+title. See "Manual ingestion".
+
+## Manual ingestion
+
+Both manual entry points — `agentmemory-web-ingest ingest <url>` and the web page —
+run the identical sequence:
+
+```
+url → urlguard → fetch → extract → distil → dedupgate → write → report
+```
+
+The result is printed to the terminal (CLI) or rendered on the page (web), and
+**nothing is written to the local store**. The store's `articles` table covers feed
+articles only.
+
+This differs from a feed article in three ways, all of them consequences of not
+persisting the request:
+
+- **No slug reuse.** The slug is derived from the title on every submission.
+- **No re-ingest by a later poll.** The URL will not be picked up again unless it also
+  appears in a subscribed feed.
+- **No local history.** `status` does not list manual submissions, because the store
+  never saw them.
+
+The `urlguard` check applies here and only here. Feed URLs are operator-configured and
+trusted; a manually submitted URL is a request arriving at runtime, and it must be
+checked before it is fetched. See "The web page" for what is rejected and why.
+
+The manual path does not bypass the dedup gate. Two key points from one manual article
+are siblings in exactly the same way as two from a feed article, and the gate is what
+keeps them from superseding each other inside agentmemory.
+
+## The web page
+
+A single page served over loopback, for submitting a URL by hand and seeing the
+result. It is an alternative to `ingest <url>`, not a richer interface — it does the
+same thing.
+
+### What it serves
+
+| Route | Method | Purpose |
+|---|---|---|
+| `/` | GET | The page: a URL field, a submit button, and a result area |
+| `/ingest` | POST | Ingest the submitted URL, return the report as JSON |
+
+The page is a static HTML form plus a small script that posts to `/ingest` and renders
+the returned report. There is no framework, no build step, and no client-side
+dependency: `webapp.py` uses `http.server.ThreadingHTTPServer` from the standard
+library and `templates.py` holds the HTML.
+
+`/ingest` is a JSON endpoint, not a form post, so the page's script can show progress
+and the result without a full page reload. The CLI remains the scriptable path for
+automation.
+
+### What the report contains
+
+```json
+{
+  "url": "https://example.com/post",
+  "title": "Some article title",
+  "status": "ok",
+  "summary_written": true,
+  "points_written": 3,
+  "points_dropped": 1,
+  "memory_ids": ["mem_...", "mem_..."],
+  "error": null
+}
+```
+
+`points_dropped` is reported rather than hidden, because it tells the operator the
+article was less informative than expected — the same signal the CLI prints. On
+failure, `status` is `"failed"` and `error` carries a message safe to display: no
+secret, no stack trace, no internal path.
+
+### Where it binds
+
+The server binds to `127.0.0.1` and nothing else. There is no option to bind to
+`0.0.0.0`, because the service holds a write credential for the memory store and
+accepts URLs that it will fetch on the operator's behalf. Exposing that on a network
+is a mistake the configuration should not make possible.
+
+Access is therefore limited to the machine the service runs on. Remote access is the
+operator's decision to make explicitly — through an SSH tunnel, or by proxying the
+port — rather than something the service offers.
+
+The port is configurable (`WEB_INGEST_WEB_PORT`, default `8787`) because a fixed
+default port is a collision waiting to happen on a developer machine.
+
+### The URL check
+
+A manually submitted URL is fetched by the service. Without a check, the page would
+let a request reach `127.0.0.1:3111` (the agentmemory daemon), the cloud metadata
+endpoint, or any other service on the host's network — turning the ingest service
+into a proxy for the host's internals.
+
+`urlguard` rejects, before any connection is made:
+
+- **Loopback** addresses (`127.0.0.0/8`, `::1`).
+- **Private** ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`).
+- **Link-local** addresses (`169.254.0.0/16`, `fe80::/10`) — this covers the cloud
+  metadata endpoint at `169.254.169.254`.
+- **Non-HTTP schemes.** Only `http` and `https` are accepted.
+- **Hosts that are bare IP literals in a blocked range.**
+
+The check is on the URL's host **before** the request is made, and the resolved
+address is checked **again** before the connection is established. Both matter: a
+hostname can resolve to a private address, and a redirect can lead to one. Following
+the resolution check means the guard applies to what the connection actually reaches,
+not merely to what the operator typed.
+
+The cost of the second check is that a legitimate public URL whose DNS resolves to a
+private address is rejected — for example a host inside a corporate network that
+resolves internally. That is the correct trade: the service must not be a path to
+the host's internal network, and an operator who needs such a URL has the feed path,
+which is configured by someone who already trusts it.
+
+**This restriction applies to manual ingestion only.** Feed URLs are operator-configured
+and are fetched without it. The web page is bound to loopback and the CLI requires
+local shell access, so the only person who can submit a manual URL is already
+positioned to reach those addresses directly — the check defends against a mistake,
+not against an attacker with local access.
+
+### Concurrency
+
+`ThreadingHTTPServer` handles each request on its own thread, so two submissions do
+not block each other. The ingestion pipeline itself is safe to run concurrently for
+distinct URLs, because a manual ingestion writes nothing to the store — the one
+shared resource a manual ingestion touches does not exist. The writes to agentmemory
+are serialised by agentmemory's own per-process lock.
+
+The web server runs alongside the scheduler in the same process, started by `web`
+when `run` is given the `--with-web` flag, or as its own process. Either way it shares
+the service's configuration and its agentmemory client.
+
 ## Interaction with agentmemory
 
 ### The write call
@@ -528,6 +688,14 @@ secret file, never written to disk in the clear by the service, and never logged
 the service writes a diagnostic report, the secret is redacted from it. The
 configuration file is not a place a secret may live — see "Secrets".
 
+**The web page must not become a proxy for the host's network.** The service fetches
+URLs on request, and it runs on a host that can reach the agentmemory daemon. A
+web page that fetched arbitrary URLs would let a request reach the daemon, the cloud
+metadata endpoint, or any internal service. The page binds to loopback only, and
+manually submitted URLs are checked against private and loopback ranges before any
+connection is made — and again after resolution, so a hostname or a redirect cannot
+reach an address the guard rejected. See "The URL check".
+
 ## Failure handling
 
 | Failure | Handling |
@@ -542,6 +710,19 @@ configuration file is not a place a secret may live — see "Secrets".
 | Write fails transiently | Retry with backoff, up to `WEB_INGEST_MAX_WRITE_ATTEMPTS`. A retry may create a duplicate memory: `mem::remember` assigns a fresh id on every call, and the request may have reached agentmemory even when the response was lost. The dedup gate does not cover this case because it runs before any write. Duplicates are bounded by `WEB_INGEST_MAX_WRITE_ATTEMPTS` and are visible in the store's report. |
 | Write fails permanently | Record the article as failed with the reason. Do not write partial sets — if the summary succeeds and a key point fails, the article is left with an incomplete set. The report lists it for manual attention. |
 
+The last three rows apply to the feed path, where the store keeps a record. The manual
+path has no store to record into, so the handling differs:
+
+| Failure | Manual handling |
+|---|---|
+| URL rejected by `urlguard` | Fail immediately with a message naming the reason. No connection is attempted. |
+| Fetch fails (any status) | Fail the request. A transient failure is retried per the fetch policy, but nothing is recorded, so there is no automatic retry in a later cycle — the operator resubmits. |
+| Article yields too little text | Fail with the reason. A manual request is a deliberate act; silently doing nothing would look like success. |
+| LLM fails or returns malformed output | Fail the request. No partial memory set is written. |
+| Write fails | Fail the request, after the retry policy. A duplicate is possible for the same reason as in the feed path, and is visible in the report. |
+| Dedup gate drops everything | Fail with the reason. The article was too self-similar to be useful. |
+
+
 The service never deletes from agentmemory. Removing ingested content is an operator
 action performed directly against agentmemory.
 
@@ -555,7 +736,9 @@ default is `~/.agentmemory-web-ingest/state.db`.
 |---|---|---|
 | `feeds` | `url` (PK), `title`, `etag`, `last_modified`, `last_polled_at`, `failures`, `disabled` | Feed polling state; conditional GET support |
 | `articles` | `canonical_url` (PK), `feed_url`, `title`, `slug`, `content_hash`, `ingested_at`, `status`, `memory_ids` (JSON), `error` | What was ingested and what it produced |
-| `queue` | `id`, `url`, `requested_at`, `status`, `error` | Ad-hoc manual URL requests |
+
+Both tables hold **feed** articles only. Manually submitted URLs are not recorded here
+— see "Manual ingestion".
 
 `content_hash` is the SHA-256 of the extracted main text. When a poll sees an article
 whose hash is unchanged, it skips it without calling the LLM. When the hash changed, the
@@ -565,11 +748,44 @@ through the normal `mem::remember` path.
 `slug` is stored per article so that a title edit does not break supersession on
 re-ingest (see "Prefix derivation").
 
+### Manual ingestion
+
+A URL submitted by hand — through `ingest <url>` or the web page — is fetched,
+distilled and written to agentmemory, and then **forgotten**. Nothing about the
+request is written to the local store.
+
+The reasoning is that agentmemory *is* the durable store. The content has been
+extracted, distilled and written; the operator has the URL in hand and no need for a
+local record of having submitted it. A second copy in SQLite would be a record nobody
+reads, in a file the operator must otherwise not have to think about.
+
+The consequences are accepted rather than worked around:
+
+- **Submitting the same URL twice writes two memory sets.** The second set does not
+  supersede the first, because supersession on re-ingest depends on the slug being
+  reused from the store, and a manual URL has no store record to reuse it from. The
+  slug is re-derived from the title, so a re-submission of an unchanged article
+  produces a parallel set of memories rather than replacing the earlier one.
+  agentmemory's own similarity-based supersession may still collapse the two sets if
+  the points are close enough, but that is incidental, not guaranteed.
+- **A manual URL is never re-ingested automatically.** It will not be picked up by a
+  later feed poll, even if the same article later appears in a subscribed feed. When it
+  does, it is ingested as a feed article, with a store record and full supersession
+  behaviour.
+
+The alternative — persisting manual requests in a `queue` table for the scheduler to
+pick up — was considered and rejected. A queue exists to survive a restart and to
+serialise requests; neither applies here. The operator is waiting for the result, and
+the CLI and the web page both report it directly. A queue would also make the request
+durable without making it *useful*, since the whole point is that the operator wants
+it done now.
+
 ## Scheduling
 
 - Feeds are polled on a fixed interval (`WEB_INGEST_FEED_POLL_INTERVAL`, default 30 minutes). Each
   feed has its own interval and its own `ETag` / `Last-Modified` conditional GET.
-- Ad-hoc URLs are processed at the start of every cycle, ahead of feed items.
+- The scheduler handles feed articles only. Manual requests are not scheduled; they are
+  executed by the CLI or the web page at the moment they are made.
 - The service processes at most `WEB_INGEST_MAX_ARTICLES_PER_CYCLE` (default 20) articles per
   cycle, so a large feed backlog is drained over several cycles rather than in one
   burst.
@@ -628,6 +844,9 @@ max_points = 8
 [state]
 dir = "/var/lib/agentmemory-web-ingest"
 
+[web]
+port = 8787
+
 [logging]
 level = "INFO"
 ```
@@ -674,6 +893,7 @@ there is never a question of which source wins for a given setting:
 | `WEB_INGEST_MAX_ARTICLES_PER_CYCLE` | `ingest.max_articles_per_cycle` | `20` | Articles processed per cycle. |
 | `WEB_INGEST_STATE_DIR` | `state.dir` | `~/.agentmemory-web-ingest` | Directory holding the local state. Created on startup if absent. |
 | `WEB_INGEST_STATE_DB` | `state.db` | `state.db` inside the state directory | SQLite file name. Absolute paths override the state directory and are used as-is. |
+| `WEB_INGEST_WEB_PORT` | `web.port` | `8787` | Port for the web page. The server binds to loopback only; the port is configurable, the address is not. |
 | `LOG_LEVEL` | `logging.level` | `INFO` | Standard logging level. |
 | `WEB_INGEST_CONFIG` | — (environment only) | — | Path to the TOML configuration file. |
 
@@ -856,6 +1076,23 @@ that the original memories are superseded (`isLatest: false`) rather than duplic
 serving a static HTML article and an RSS feed, with a stubbed LLM returning a fixed
 distillation. Assert the exact set of `tools/call` requests issued.
 
+**Unit — the URL guard.** Assert that loopback, private, link-local and
+cloud-metadata addresses are rejected; that a non-HTTP scheme is rejected; that a
+hostname resolving to a private address is rejected; and that a public address is
+accepted. The guard is pure, so these are plain function calls — no network, no
+server. The redirect case is covered by asserting that the resolved address is
+re-checked, not just the URL's host.
+
+**Unit — manual ingestion does not touch the store.** Run a manual ingestion against a
+stubbed pipeline and assert that the store records nothing — the `articles` table is
+unchanged before and after. This pins the behaviour the design commits to, so a later
+change that adds a queue table does not land silently.
+
+**Integration — the web page.** Start the server on an ephemeral port, `POST` a URL to
+`/ingest`, and assert the JSON report has the documented shape. Assert that the
+server's socket is bound to loopback. Assert that a blocked URL returns a failure
+report naming the reason and issues no outbound request.
+
 ## Open questions
 
 - **Concurrency.** The service writes sequentially today. If write latency becomes the
@@ -871,3 +1108,21 @@ distillation. Assert the exact set of `tools/call` requests issued.
   points live alongside the new ones. Whether to explicitly retire the previous
   article's memories is not decided here; it would need the previous `memory_ids` from
   the store and a `mem::forget` call, which this design does not perform.
+- **Duplicates from manual re-submission.** Because manual submissions are not
+  persisted, submitting the same URL twice writes two memory sets rather than
+  superseding the first. This is accepted (see "Manual ingestion"), but it may prove
+  annoying in practice — an operator who clicks the button twice gets two copies. The
+  obvious fix is a short-lived in-memory cache of recently submitted URLs, which
+  would prevent accidental double-submission without persisting anything. Whether
+  that is worth the added state is not decided here.
+- **Web page in a container.** The page binds to loopback, which means a container
+  publishing it needs a port mapping to reach it, and any host that can reach that
+  port can submit URLs. The URL guard limits what those requests can reach, but the
+  page itself has no authentication. Whether to add one — a bearer token, or keeping
+  the page off by default in container deployments — is not decided here.
+- **agentmemory not yet reachable.** The service writes to agentmemory over HTTP and
+  reads its configuration from the environment. In a container, agentmemory may not
+  be listening yet when the service starts. The design does not probe the daemon at
+  startup beyond the authentication check, so a service that starts first will fail
+  its first writes and retry them. Whether startup should wait for the daemon to
+  become reachable is not decided here.
