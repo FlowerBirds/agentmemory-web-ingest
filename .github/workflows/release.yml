@@ -8,7 +8,10 @@ name: release
 on:
   push:
     tags:
+      # Both `v0.1.0` and `0.1.0` are accepted. The `v` is optional in the
+      # version check and in the image tags either way.
       - "v*"
+      - "[0-9]*"
   workflow_dispatch:
     inputs:
       tag:
@@ -37,14 +40,24 @@ jobs:
           # the release points at the right commit.
           fetch-depth: 0
 
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
       - name: Resolve the version
         id: version
         run: |
           set -euo pipefail
           TAG="${{ inputs.tag || github.ref_name }}"
           VERSION="${TAG#v}"
+          MAJOR="${VERSION%%.*}"
+          MINOR="${VERSION#*.}"
+          MINOR="${MINOR%%.*}"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "major=$MAJOR" >> "$GITHUB_OUTPUT"
+          echo "minor=$MINOR" >> "$GITHUB_OUTPUT"
           echo "Releasing $TAG (version $VERSION)"
 
       - name: Verify the tag matches pyproject.toml
@@ -62,11 +75,6 @@ jobs:
             exit 1
           fi
           echo "Version $VERSION matches pyproject.toml"
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
 
       - name: Install build tooling
         run: python -m pip install --upgrade pip build twine
@@ -103,9 +111,13 @@ jobs:
         uses: docker/metadata-action@v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          # The version is taken from the resolved tag rather than from
+          # `type=semver`, which reads the git ref the workflow was triggered
+          # on. A dispatch run is triggered on a branch, so semver would find
+          # no version and the image would carry only the `latest` tag.
           tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=${{ steps.version.outputs.version }}
+            type=raw,value=${{ steps.version.outputs.major }}.${{ steps.version.outputs.minor }}
             type=raw,value=latest
 
       - name: Build and push the image

@@ -284,7 +284,8 @@ creates a GitHub Release with the wheel and sdist attached:
 
 ```bash
 # The tag is the version. It must match the version in pyproject.toml —
-# the workflow fails if they disagree.
+# the workflow fails if they disagree. The `v` prefix is optional: both
+# `v0.2.0` and `0.2.0` trigger the workflow and produce the same image tags.
 sed -i 's/^version = ".*"/version = "0.2.0"/' pyproject.toml
 git add pyproject.toml
 git commit -m "Release 0.2.0"
@@ -297,6 +298,8 @@ What that produces:
 - `agentmemory_web_ingest-0.2.0-py3-none-any.whl` and the sdist, attached to
   the GitHub Release
 - `ghcr.io/flowerbirds/agentmemory-web-ingest:0.2.0`, `:0.2` and `:latest`
+
+The same release can be run by hand from the Actions tab with a `tag` input.
 
 No secrets are needed: the image is pushed with the automatic `GITHUB_TOKEN` and
 the release is created with the same token.
