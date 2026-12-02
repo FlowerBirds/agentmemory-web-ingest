@@ -533,7 +533,9 @@ action performed directly against agentmemory.
 
 ## Local store
 
-SQLite, one file, default `~/.web-ingest/state.db`.
+SQLite, one file. The path is resolved from two environment variables
+(`WEB_INGEST_STATE_DIR` and `WEB_INGEST_STATE_DB`); see "Configuration". The
+default is `~/.agentmemory-web-ingest/state.db`.
 
 | Table | Columns | Purpose |
 |---|---|---|
@@ -588,7 +590,8 @@ agentmemory plugins and MCP shim already read.
 | `WEB_INGEST_MAX_WRITE_ATTEMPTS` | `3` | Write retries before the article is marked failed. |
 | `WEB_INGEST_MAX_FEED_FAILURES` | `10` | Consecutive poll failures before a feed is disabled. |
 | `WEB_INGEST_MAX_ARTICLES_PER_CYCLE` | `20` | Articles processed per cycle. |
-| `WEB_INGEST_STATE_DB` | `~/.web-ingest/state.db` | SQLite path. |
+| `WEB_INGEST_STATE_DIR` | `~/.agentmemory-web-ingest` | Directory holding the local state. Created on startup if absent. |
+| `WEB_INGEST_STATE_DB` | `state.db` inside `WEB_INGEST_STATE_DIR` | SQLite file name. Absolute paths override `WEB_INGEST_STATE_DIR` and are used as-is. |
 | `LOG_LEVEL` | `INFO` | Standard logging level. |
 
 `WEB_INGEST_DEDUP_THRESHOLD` is deliberately configurable but its default matches
@@ -601,6 +604,40 @@ operator's own working memory. Because agentmemory scopes memories by `project` 
 operator's personal recall unless deliberately shared. The default is a stable slug so
 that re-ingesting an article finds and supersedes its own earlier memories — the same
 requirement that makes the prefix slug stable.
+
+### State path resolution
+
+The state directory and the state file are configured separately, because the two are
+set by different people in different deployments:
+
+- A **container operator** mounts a volume at a fixed path and sets
+  `WEB_INGEST_STATE_DIR=/var/lib/agentmemory-web-ingest`. Everything the service
+  persists lands inside that one directory, so one volume covers the database and
+  anything else added later.
+- A **developer** running the service locally usually wants the file in a predictable
+  place and never touches either variable; the default
+  `~/.agentmemory-web-ingest/state.db` applies.
+
+Resolution order for the database path:
+
+1. If `WEB_INGEST_STATE_DB` is an **absolute path**, it is used verbatim.
+   `WEB_INGEST_STATE_DIR` is ignored.
+2. Otherwise `WEB_INGEST_STATE_DB` is a **file name** resolved inside
+   `WEB_INGEST_STATE_DIR`.
+3. If `WEB_INGEST_STATE_DB` is unset, the file name defaults to `state.db`, resolved
+   the same way.
+
+A relative `WEB_INGEST_STATE_DB` combined with an unset `WEB_INGEST_STATE_DIR` falls
+back to the default directory — it never resolves against the process working
+directory, because that would make the store's location depend on how the service was
+launched.
+
+`WEB_INGEST_STATE_DIR` is created on startup if it does not exist (parents included).
+The service creates the directory, not the operator: a missing directory is a normal
+first-run condition, whereas a missing `AGENTMEMORY_SECRET` is a configuration error
+and must fail loudly. If the directory cannot be created or written to, startup fails
+with a clear error rather than degrading to an in-memory store — a silently volatile
+store would re-fetch and re-distil every article on each restart.
 
 ## Testing
 
@@ -627,6 +664,13 @@ tokenizer filter (longer than two characters).
 
 **Unit — the store.** Round-trip articles and feeds; verify that an unchanged
 `content_hash` is detected and that a changed one is not.
+
+**Unit — the state path resolution.** Assert each branch of "State path resolution":
+an absolute `WEB_INGEST_STATE_DB` overrides `WEB_INGEST_STATE_DIR`; a relative
+`WEB_INGEST_STATE_DB` resolves inside `WEB_INGEST_STATE_DIR`; an unset
+`WEB_INGEST_STATE_DB` falls back to `state.db` inside the directory; and a relative
+file name with an unset directory falls back to the default directory rather than the
+working directory.
 
 **Integration — against a real agentmemory.** Start agentmemory with an embedding
 provider, ingest one article with several key points, and assert that all of them come

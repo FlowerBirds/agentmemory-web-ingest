@@ -75,6 +75,25 @@ table in the design document for the full list and defaults. The required ones a
 | `LLM_MODEL` | Model id for the distillation LLM |
 | `WEB_INGEST_FEEDS` | Comma-separated feed URLs, or a path to a JSON file of feed descriptors |
 
+## State
+
+The local SQLite store lives at `~/.agentmemory-web-ingest/state.db` by default. Two
+variables control it:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `WEB_INGEST_STATE_DIR` | `~/.agentmemory-web-ingest` | Directory holding the local state. Created on startup if absent. |
+| `WEB_INGEST_STATE_DB` | `state.db` inside `WEB_INGEST_STATE_DIR` | SQLite file name. An absolute path is used as-is and overrides the directory. |
+
+Separating the directory from the file name means a container only needs one volume
+mounted: point `WEB_INGEST_STATE_DIR` at it and everything the service persists lands
+inside.
+
+```
+docker run -v web-ingest-state:/var/lib/agentmemory-web-ingest \
+  -e WEB_INGEST_STATE_DIR=/var/lib/agentmemory-web-ingest ...
+```
+
 ## Licence
 
 TBD
