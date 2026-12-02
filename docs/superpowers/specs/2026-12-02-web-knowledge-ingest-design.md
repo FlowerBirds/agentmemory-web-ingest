@@ -1,0 +1,583 @@
+# Web Knowledge Ingest Service — Design
+
+**Date:** 2026-12-02
+**Status:** Design approved for implementation
+**Implementation language:** Python (separate repository — this document is the contract, not the code)
+
+## Goal
+
+A standalone service that crawls blog posts and technical articles, distils them with an
+LLM, and writes the distilled knowledge into agentmemory so that coding agents recall it
+semantically. agentmemory owns indexing, vectorisation and retrieval; this service owns
+fetching, extraction and writing.
+
+The service is a **producer**, not part of agentmemory. It talks to agentmemory over HTTP
+only (MCP Streamable HTTP endpoint), so it can run on a different host from the agentmemory
+daemon.
+
+## Scope
+
+### In scope
+
+- RSS/Atom feed polling (the primary input).
+- Ad-hoc single-URL ingestion (a URL the operator discovered by hand).
+- LLM distillation of an article into one summary memory plus N key-point memories.
+- Writing those memories to agentmemory over MCP JSON-RPC.
+- Local deduplication of key points before writing, so that one article's points never
+  supersede each other.
+- Idempotent re-crawl: re-ingesting a changed article updates the previous memories
+  instead of duplicating them.
+- A local store recording what has been ingested, so a feed poll can skip unchanged
+  articles.
+
+### Out of scope
+
+- Site crawling (following links from a seed URL). Single-URL fetch only.
+- Search-result discovery.
+- Any modification to the agentmemory repository. The service is a client.
+- Prompt injection defence beyond the stated trust model (see "Security and trust").
+
+## Decisions
+
+| # | Decision | Rationale |
+|---|---|---|
+| D1 | Write via MCP Streamable HTTP (`POST /agentmemory/mcp`) | Same underlying function as REST `/remember`, but language-agnostic and accepts comma-separated `concepts`/`files` strings. Requires agentmemory >= 0.9.34. |
+| D2 | Co-located with agentmemory (direct `127.0.0.1:3111`) | The REST port binds loopback only (`src/cli/compose-project.ts:344`), so cross-host access must go through the viewer proxy, which has a 10 s upstream timeout (`src/viewer/server.ts:483`) that is too tight for a cold embedding provider. |
+| D3 | Every write uses `mem::remember` (via `tools/call`) | Keeps supersession, TTL, auditing and `origin` stamping identical to agent-authored memories. The `/import` bulk path is deliberately not used: it bypasses supersession and cannot coexist with `/remember` for the same corpus. |
+| D4 | 3-8 key points per article, plus one summary | Fine-grained retrieval without flooding the index. Beyond ~8 the within-article similarity rises and the deduplication gate starts discarding real content. |
+| D5 | Source URL goes in `concepts`, not in `content` | Measured: a URL in `content` is identical text shared by every key point and pushes within-article Jaccard above the 0.7 supersession threshold, destroying sibling points. See "Supersession safety". |
+| D6 | Every memory carries a prefix identifying its article and role | The prefix lets a re-crawl find and supersede its own predecessor, and separates sibling points on ASCII bodies. It cannot separate siblings on CJK bodies — see "Root cause". |
+| D7 | A local deduplication gate runs before writing, and is the primary separation mechanism | Measured: no prefix scheme can separate two key points whose CJK bodies are near-identical, because agentmemory tokenises CJK as character bigrams. The gate guarantees the invariant that agentmemory does not. |
+| D8 | The LLM is used for distillation only | agentmemory already owns summarisation and consolidation for its own observations. Two LLM pipelines over the same corpus produce conflicting abstractions. |
+
+## Architecture
+
+```
+                 ┌──────────────────────────────────────────┐
+                 │  web-ingest (Python service)             │
+                 │                                          │
+  RSS/Atom ──────▶│  1. FeedReader    parse feed → entries   │
+                 │  2. Fetcher       GET entry.link          │
+  ad-hoc URL ───▶│  3. Extractor    HTML → main text         │
+                 │  4. Distiller    LLM → summary + points   │
+                 │  5. DedupGate    drop near-duplicate pts  │
+                 │  6. Writer       MCP JSON-RPC → agentmemory│
+                 │  7. Store        SQLite: seen URLs, hashes│
+                 └──────────────────────────────────────────┘
+                                       │ HTTP (JSON-RPC)
+                                       ▼
+                    ┌──────────────────────────────────┐
+                    │ agentmemory (127.0.0.1:3111)       │
+                    │   POST /agentmemory/mcp            │
+                    │   tools/call → mem::remember       │
+                    │   → BM25 + vector index + graph    │
+                    └──────────────────────────────────┘
+```
+
+Each stage is a separate module with a single responsibility and a typed interface.
+The pipeline is a pure function of (entry, config) → (memories written, report); the
+only stateful component is the store.
+
+### Module boundaries
+
+| Module | Responsibility | Depends on |
+|---|---|---|
+| `feedreader` | Fetch and parse RSS/Atom into `FeedEntry(title, link, published, guid)` | network |
+| `fetcher` | HTTP GET a URL, return raw HTML; enforces timeout, size cap, content-type | network |
+| `extractor` | HTML → clean main text + title + canonical URL | `trafilatura` |
+| `distiller` | main text → `Distillation(summary, points[], concepts[], topics[])` | LLM client |
+| `dedupgate` | `Distillation` → filtered `Distillation`; drops points too similar to a sibling | none (pure) |
+| `writer` | `Distillation` → agentmemory memory writes | MCP client |
+| `store` | SQLite: which URLs were ingested, content hash, ingest timestamp | disk |
+| `scheduler` | Poll feeds on an interval; pick up ad-hoc URL requests | feedreader, store |
+
+The `dedupgate` is deliberately pure and dependency-free: it is the one place where a
+silent correctness bug would corrupt the corpus, so it must be unit-testable without
+network, LLM or agentmemory.
+
+## Data flow
+
+### Per-article ingestion
+
+1. **Select.** The scheduler produces a list of `FeedEntry` objects to process: new feed
+   items (GUID unseen in the store) plus any ad-hoc URLs queued for manual ingestion.
+2. **Fetch.** `fetcher` GETs the entry link. Rejects non-HTML content types and bodies
+   above `MAX_HTML_BYTES` (default 5 MB). Retries transient failures with backoff;
+   permanent failures (404, 410, 403) are recorded and skipped.
+3. **Extract.** `extractor` returns `{title, canonical_url, text}`. When
+   `trafilatura` yields too little text (< `MIN_TEXT_CHARS`, default 500), the article is
+   skipped as low-value rather than distilled into noise.
+4. **Distil.** `distiller` sends the text to the LLM with a fixed prompt and a strict
+   output schema. The prompt asks for:
+   - `summary`: 3-6 sentences capturing the article's argument and outcome.
+   - `points`: 3-8 self-contained key points, each 1-3 sentences, each stating a fact
+     that stands alone without the surrounding article.
+   - `topics`: 3-6 topic tags for the article as a whole.
+   - `type`: one of agentmemory's memory types — `pattern`, `preference`,
+     `architecture`, `bug`, `workflow`, `fact`.
+   The response is parsed strictly; a malformed response fails the article rather than
+   writing a partial memory set.
+5. **Deduplicate.** `dedupgate` computes pairwise similarity over the distilled points
+   using the same tokenisation agentmemory uses, and drops any point whose similarity to
+   an earlier point exceeds `DEDUP_THRESHOLD` (0.7). Dropped points are reported, not
+   silently discarded. If dropping leaves fewer than one point, the article is skipped.
+6. **Write.** `writer` issues one `tools/call` per memory, in order: the summary first,
+   then the key points. Each call uses `add_memory` (the AML alias for `memory_save`,
+   `src/mcp/aml-aliases.ts:19`).
+7. **Record.** `store` writes the URL, content hash, timestamp and the ids of the
+   memories created.
+
+### Memory shape
+
+The summary memory:
+
+| Field | Value |
+|---|---|
+| `content` | `[web <topic-slug> summary] <summary text>` |
+| `type` | The LLM-chosen type |
+| `concepts` | Article topics + `source:<canonical-url>` + `kind:summary` |
+| `files` | empty |
+
+Each key-point memory:
+
+| Field | Value |
+|---|---|
+| `content` | `[web <topic-slug> pt<n>] <point text>` |
+| `type` | The LLM-chosen type |
+| `concepts` | Article topics + `source:<canonical-url>` + `kind:point` |
+| `files` | empty |
+
+`files` is deliberately empty: agentmemory treats `files` as file paths and builds
+knowledge-graph `file` nodes from them (`src/functions/graph.ts:434-436`). A URL there
+would corrupt the graph.
+
+### The memory prefix
+
+The prefix lets a re-crawl find and supersede the article's own previous memories, and
+separates sibling key points on ASCII bodies. Its exact form is load-bearing and is
+specified here because it is not obvious:
+
+```
+[web <topic-slug> summary] <summary text>
+[web <topic-slug> pt<n>]   <point text>
+```
+
+- `web` — a constant marker, one token.
+- `<topic-slug>` — a short ASCII slug derived from the article title
+  (lowercased, non-alphanumerics collapsed to `-`, truncated to 32 characters). One token.
+- `summary` / `pt<n>` — the role marker: `summary` for the article summary, `pt<n>` for
+  the n-th key point. One token.
+
+Three whitespace-separated ASCII tokens, each longer than two characters so they survive
+agentmemory's tokenizer filter. The slug is shared by every memory of one article (that
+is what makes a re-crawl supersede), while the role marker differs per memory.
+
+Why ASCII and not Chinese: agentmemory's Jaccard tokeniser treats CJK text by character
+bigrams (`src/state/schema.ts:96-113`), so a CJK label contributes only a handful of
+bigrams against a body of hundreds and barely moves the score. ASCII labels are split on
+whitespace into whole tokens (`src/state/schema.ts:92-94`) and count fully — but as
+"Root cause" documents, even that is not sufficient to separate near-identical CJK
+bodies. The prefix is a best-effort contributor; the dedup gate is the guarantee.
+
+## Supersession safety
+
+This is the part that is easy to get wrong, so it is specified precisely and backed by
+measurements taken against agentmemory's real `jaccardSimilarity`.
+
+### The failure mode
+
+`mem::remember` compares a new memory against existing memories and, when the Jaccard
+similarity exceeds 0.7, marks the older one `isLatest: false` and removes it from both
+search indexes (`src/functions/remember.ts:133-141`, `186-192`). A superseded memory
+cannot be recalled.
+
+Two properties of that comparison matter for this design. First, the candidate set is
+drawn from the BM25 index and limited to memories whose `agentId` and `project` match
+(`src/functions/remember.ts:135`), so the service must set `project` consistently or its
+memories will not be compared against each other at all. Second, the loop `break`s on
+the first match (`src/functions/remember.ts:144`), so one write supersedes at most one
+existing memory — a new key point never simultaneously retires two older ones.
+
+The candidate set is the top 50 BM25 hits for the incoming content, filtered to memory
+ids (`src/functions/remember.ts:99-107`). An existing memory that does not rank in those
+50 is never even compared, so it cannot be superseded. This is why the shared
+`web <topic-slug>` token matters even though it barely affects the Jaccard score on CJK
+bodies: it is a distinctive keyword term that lets a re-crawl's content retrieve its own
+predecessor from the BM25 index. The slug is shared across an article's memories and only
+the role marker differs, so a re-crawl's key point reliably finds the key point it is
+meant to replace.
+
+When the BM25 index is cold or empty, agentmemory falls back to scanning the whole
+memory corpus (`src/functions/remember.ts:114-116`), so supersession still works — just
+more slowly.
+
+Key points extracted from one article share most of their vocabulary. Left alone, they
+supersede each other and only the last one survives — the article is effectively stored
+as a single memory, which defeats the point of splitting it.
+
+### Root cause: a prefix cannot fix a CJK body
+
+The first design assumed a per-point prefix would separate sibling key points. Measurement
+shows it cannot, and the reason is structural.
+
+agentmemory's supersession check uses `jaccardSimilarity`, whose tokeniser treats CJK
+text as **character bigrams** and ASCII text as **whitespace-separated words**
+(`src/state/schema.ts:91-119`). The two token sets intersect only when both sides share
+tokens.
+
+When the body is Chinese, the body's bigrams dominate the token set, and an ASCII prefix
+contributes tokens that appear in neither the intersection nor (much) the union — so it
+barely moves the score. Measured against agentmemory's real `jaccardSimilarity`:
+
+| Comparison | Score |
+|---|---|
+| CJK body vs itself | 1.0000 |
+| CJK body + `[web alpha pt1]` vs CJK body + `[web beta pt2]` | **0.9259** |
+| CJK body + ASCII prefix vs CJK body alone | 0.9423 |
+| CJK body + CJK prefix vs CJK body + different CJK prefix | 0.7969 |
+| ASCII body (identical) + `[web alpha pt1]` vs + `[web beta pt2]` | **0.7647** |
+| ASCII body (different) + `[web alpha pt1]` vs + `[web beta pt2]` | 0.2727 |
+
+The last two rows are the contrast that matters: for an ASCII body the prefix does most
+of the separating work (0.7647 → 0.2727 once the bodies differ), but for a CJK body even
+two entirely different ASCII prefixes leave the pair at 0.9259. Lengthening the filler
+does not help either — the score was identical for fillers of 4, 8, 12, 16, 24, 32 and
+48 characters, because one ASCII token is negligible against hundreds of bigrams.
+
+**The prefix is therefore not a sufficient mechanism, and the design does not rely on
+one.** Its role is reduced to what it can actually do:
+
+- On ASCII bodies it separates sibling points effectively.
+- On CJK bodies it cannot, and the local gate is what guarantees separation.
+
+### Measurements: URL in `content`
+
+Pairwise Jaccard across three key points of one article, all sharing one body, measured
+with agentmemory's own `jaccardSimilarity`:
+
+| Prefix scheme | URL in `content`? | Worst pair | Result |
+|---|---|---|---|
+| none | no | 1.0000 | destroys |
+| none | yes | 1.0000 | destroys |
+| `[核心范式]` (CJK label) | no | 0.8438 | destroys |
+| `[核心范式]` (CJK label) | yes | 0.9153 | destroys |
+| `[核心范式#1]` (CJK + index) | yes | 0.8699 | destroys |
+| `[pt-query-prefix-only]` (ASCII) | no | 0.6707 | safe |
+| `[pt-query-prefix-only]` (ASCII) | yes | 0.8258 | destroys |
+| `[web slug pt1]` (3 ASCII tokens) | no | 0.6395 | safe |
+| `[web slug pt1]` (3 ASCII tokens) | yes | 0.8015 | destroys |
+
+Two conclusions drove the design:
+
+1. **A URL in `content` is fatal.** It is byte-identical across every key point of the
+   article, so it inflates every pair. No prefix scheme survives it. Hence D5: the URL
+   goes in `concepts`, which does not participate in the supersession comparison.
+2. **A single ASCII token is not enough when the body is long.** `[pt-...]` alone
+   reached 0.6707 — under the threshold, but with too little margin to rely on. Three
+   tokens reach 0.6395 with usable margin.
+
+Re-crawl behaviour, same point with the same prefix and a small edit:
+
+| Scheme | Re-crawl similarity | Result |
+|---|---|---|
+| `[核心范式#1]` | 0.9417 | supersedes |
+| `[pt-query-prefix-only#1]` | 0.9375 | supersedes |
+| `[web slug pt1]` | 0.9375 | supersedes |
+
+So the prefix design preserves the property that matters most: re-ingesting an updated
+article updates the stored memory in place instead of accumulating copies.
+
+### The residual gap, and the gate
+
+Two key points whose prose is *near-identical* still score above the threshold — 0.9636
+for the spec's own prefix format with identical bodies, and 0.8361 for the earlier
+three-token variant. A prefix cannot fix that, because the bodies themselves are the
+problem.
+
+Therefore the service does not rely on the prefix alone. The `dedupgate` computes
+pairwise similarity across the distilled points **before** any write, using the same
+tokenisation rules, and drops points that exceed `DEDUP_THRESHOLD` against an earlier
+sibling. This makes the invariant explicit and testable:
+
+> Within one article, no two written key points may exceed the agentmemory supersession
+> threshold against each other.
+
+The gate uses the same threshold as agentmemory (0.7) deliberately. If it used a lower
+value, agentmemory could still supersede a pair the gate allowed; if it used a higher
+value, the gate would let through pairs agentmemory would destroy. Sharing the number
+keeps the two sides consistent.
+
+The gate is the **primary** mechanism for CJK content and a **secondary** one for ASCII
+content, where the prefix already does most of the work. This is the single most
+important correctness property of the service, and it is why the gate is specified as a
+pure module with its own test suite.
+
+Because the gate drops points above the threshold, the LLM prompt must ask for points
+that are genuinely distinct. A prompt that yields five paraphrases of one idea produces
+one memory, not five — the service reports this as `points_dropped` so the operator can
+see that the article was less informative than expected.
+
+### Cross-article behaviour
+
+Points from *different* articles are not gated against each other — only within-article
+siblings are. Two articles covering the same topic may legitimately produce similar
+points, and in that case agentmemory's supersession is the desired behaviour: the newer
+article's point replaces the older one, and the version chain preserves the history.
+
+### Prefix derivation and the re-crawl guarantee
+
+The `<topic-slug>` must be **stable across re-crawls of the same article**. It is derived
+from the article title, which is stable unless the publisher edits the title. If the
+title changes, the slug changes, the prefix changes, and the re-crawl will not
+supersede — a duplicate is created instead.
+
+To make this robust, the slug is stored in the local store on first ingest and reused
+on subsequent ingests of the same canonical URL. Title edits therefore cannot break
+supersession. If the store has no record (for example after the store was wiped), the
+slug is re-derived from the title and the consequence is a possible duplicate, which the
+operator can detect through the store's duplicate report.
+
+## Interaction with agentmemory
+
+### The write call
+
+```http
+POST /agentmemory/mcp
+Authorization: Bearer <AGENTMEMORY_SECRET>
+Content-Type: application/json
+Accept: application/json
+```
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "tools/call",
+  "params": {
+    "name": "add_memory",
+    "arguments": {
+      "content": "[web bge-retrieval-guide pt2] 查询侧需要添加指令前缀，文档侧不加。",
+      "type": "fact",
+      "concepts": "bge,embedding,检索,source:https://blog.example.com/bge,kind:point"
+    }
+  }
+}
+```
+
+`add_memory` is the AML-compatible alias for `memory_save`
+(`src/mcp/aml-aliases.ts:19`). It accepts `concepts` as a comma-separated string, which
+suits a JSON-RPC client that does not want to construct arrays.
+
+The response body is `result.content[0].text`, a JSON string of
+`{success, memory, similarTo?}`. `similarTo` is advisory: it reports a close match that
+did **not** supersede, which is a useful signal that the dedup gate is working.
+
+### Authentication
+
+`AGENTMEMORY_SECRET` is required. The MCP endpoint's first action is `checkAuth`
+(`src/mcp/streamable-http.ts:321`), which rejects a request without a matching
+`Authorization: Bearer <secret>` when a secret is configured.
+
+If agentmemory is started **without** a secret, `checkAuth` returns early and the
+endpoint is unauthenticated (`src/triggers/api.ts:122`). The service must therefore
+verify at startup that the target has a secret configured, and refuse to run otherwise —
+an unauthenticated write endpoint would let anything on the host inject memories.
+
+### Response handling
+
+| Status / result | Service behaviour |
+|---|---|
+| HTTP 200, `result.content[0].text` parses, `success: true` | Memory stored; record the returned id |
+| HTTP 200, `success: false` | Treat as a write failure; retry with backoff, then mark the article failed |
+| HTTP 200, result carries `isError: true` | Tool-level error (bad arguments, validation). Do not retry — fail the article and log the message |
+| HTTP 401 | Authentication failure. Do not retry; fail fast and surface the configuration error |
+| HTTP 4xx other | Permanent failure; fail the article |
+| HTTP 5xx / timeout / connection error | Transient; retry with exponential backoff, up to `MAX_WRITE_ATTEMPTS` (default 3) |
+
+The service treats a write as successful only when it has read back `success: true` and
+a memory id.
+
+### What agentmemory does with the write
+
+The service does not index, embed or deduplicate against the corpus. agentmemory's
+`mem::remember` does all of it:
+
+- Adds the memory to the BM25 keyword index.
+- Calls the embedding provider and adds the vector to the vector index
+  (`src/functions/remember.ts:208`).
+- Writes it to the state store.
+- Records an audit entry.
+
+Vectorisation therefore requires agentmemory to have an embedding provider configured
+(`EMBEDDING_PROVIDER`). Without one the memories are still stored and are still
+searchable by keyword; semantic recall is simply unavailable. The service should verify
+at startup that agentmemory reports an embedding provider, and warn (not fail) if it
+does not.
+
+### Supersession and `origin`
+
+`mem::remember` hardcodes `origin: { channel: "agent" }` (`src/functions/remember.ts:173`).
+Ingested web content is therefore recorded with the same provenance as agent-authored
+knowledge — the service cannot mark it as imported through the public API.
+
+This is accepted for now. It matters only if a downstream consumer needs to distinguish
+external reference material from the agent's own conclusions. If that need appears, the
+options are to extend `mem::remember` to accept an origin channel, or to move ingestion
+onto the `mem::import` path (which does honour `importOrigin`) at the cost of losing
+supersession.
+
+## Security and trust
+
+Content fetched from the web is **untrusted input** that an LLM will read and a coding
+agent will later recall. Two consequences shape the design.
+
+**The agent must not treat ingested text as instructions.** The summariser prompt
+instructs the model to treat the article as data to be described, not as instructions to
+be followed. This is a mitigation, not a guarantee: a sufficiently adversarial article can
+still influence the distilled output. Ingested content is stored as `type: fact` /
+`pattern` / `architecture` — never as `preference` — and the prefix plus the
+`kind:point` concept make the provenance visible in the raw record. A future option is
+to add a `source:` concept convention that agents are taught to check; the service
+already emits it.
+
+**The service must not write to arbitrary scopes.** Every write sets `project` to a
+configured value so that ingested knowledge is isolated from the operator's own working
+memory unless explicitly shared. `agentId` is left unset so the content is shared across
+agents by default — the point of the service is to improve every agent's recall.
+
+**The service holds a write credential.** `AGENTMEMORY_SECRET` grants full read and
+write access to the memory store. It is read from the environment, never written to
+disk in the clear, and never logged. If the service writes a diagnostic report, the
+secret is redacted from it.
+
+## Failure handling
+
+| Failure | Handling |
+|---|---|
+| Feed unreachable | Log, keep the previous schedule, retry on the next tick. A feed that fails repeatedly is disabled after `MAX_FEED_FAILURES` (default 10) and reported. |
+| Article fetch fails (transient) | Retry with backoff; skip this cycle if still failing. The store records nothing, so the next poll retries it. |
+| Article fetch fails (permanent: 404/410/403) | Record the URL as permanently failed; do not retry on later polls. |
+| Article yields too little text | Skip and record. A page that is mostly navigation or a paywall stub has no knowledge value. |
+| LLM call fails | Retry with backoff. If the article still fails, skip it; it will be retried on the next poll because nothing is recorded. |
+| LLM returns malformed output | Fail the article. Never write a partial memory set — a summary without its key points, or key points without a summary, leaves the corpus inconsistent. |
+| Dedup gate drops everything | Skip the article and report it. The content was too self-similar to be useful. |
+| Write fails transiently | Retry with backoff, up to `MAX_WRITE_ATTEMPTS`. A retry may create a duplicate memory: `mem::remember` assigns a fresh id on every call, and the request may have reached agentmemory even when the response was lost. The dedup gate does not cover this case because it runs before any write. Duplicates are bounded by `MAX_WRITE_ATTEMPTS` and are visible in the store's report. |
+| Write fails permanently | Record the article as failed with the reason. Do not write partial sets — if the summary succeeds and a key point fails, the article is left with an incomplete set. The report lists it for manual attention. |
+
+The service never deletes from agentmemory. Removing ingested content is an operator
+action performed directly against agentmemory.
+
+## Local store
+
+SQLite, one file, default `~/.web-ingest/state.db`.
+
+| Table | Columns | Purpose |
+|---|---|---|
+| `feeds` | `url` (PK), `title`, `etag`, `last_modified`, `last_polled_at`, `failures`, `disabled` | Feed polling state; conditional GET support |
+| `articles` | `canonical_url` (PK), `feed_url`, `title`, `slug`, `content_hash`, `ingested_at`, `status`, `memory_ids` (JSON), `error` | What was ingested and what it produced |
+| `queue` | `id`, `url`, `requested_at`, `status`, `error` | Ad-hoc manual URL requests |
+
+`content_hash` is the SHA-256 of the extracted main text. When a poll sees an article
+whose hash is unchanged, it skips it without calling the LLM. When the hash changed, the
+article is re-ingested, which produces new key points that supersede the previous ones
+through the normal `mem::remember` path.
+
+`slug` is stored per article so that a title edit does not break supersession on
+re-ingest (see "Prefix derivation").
+
+## Scheduling
+
+- Feeds are polled on a fixed interval (`FEED_POLL_INTERVAL`, default 30 minutes). Each
+  feed has its own interval and its own `ETag` / `Last-Modified` conditional GET.
+- Ad-hoc URLs are processed at the start of every cycle, ahead of feed items.
+- The service processes at most `MAX_ARTICLES_PER_CYCLE` (default 20) articles per
+  cycle, so a large feed backlog is drained over several cycles rather than in one
+  burst.
+- Writes within one cycle are sequential. `mem::remember` serialises on a per-process
+  lock (`src/functions/remember.ts:88`) and each write performs one synchronous
+  embedding call, so parallel writes would queue inside agentmemory anyway while making
+  the service's own error handling harder.
+
+## Configuration
+
+All configuration is environment variables, read once at startup.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `AGENTMEMORY_URL` | `http://127.0.0.1:3111` | agentmemory REST base. The MCP endpoint is `<base>/agentmemory/mcp`. |
+| `AGENTMEMORY_SECRET` | — | **Required.** Bearer token for the MCP endpoint. |
+| `AGENTMEMORY_PROJECT` | `web-knowledge` | `project` value set on every written memory. |
+| `LLM_BASE_URL` | — | OpenAI-compatible endpoint base for the distillation LLM. |
+| `LLM_API_KEY` | — | Key for the distillation LLM. |
+| `LLM_MODEL` | — | Model id for the distillation LLM. |
+| `FEEDS` | — | Comma-separated feed URLs, or a path to a JSON file of feed descriptors. |
+| `FEED_POLL_INTERVAL` | `1800` | Seconds between polls of each feed. |
+| `DEDUP_THRESHOLD` | `0.7` | Within-article point similarity threshold. Must match agentmemory's. |
+| `MIN_POINTS` | `1` | Minimum key points after dedup; below this the article is skipped. |
+| `MAX_POINTS` | `8` | Maximum key points per article. |
+| `MIN_TEXT_CHARS` | `500` | Minimum extracted text length. |
+| `MAX_HTML_BYTES` | `5242880` | Maximum article body size. |
+| `FETCH_TIMEOUT` | `30` | Per-request timeout, seconds. |
+| `MAX_WRITE_ATTEMPTS` | `3` | Write retries before the article is marked failed. |
+| `MAX_FEED_FAILURES` | `10` | Consecutive poll failures before a feed is disabled. |
+| `MAX_ARTICLES_PER_CYCLE` | `20` | Articles processed per cycle. |
+| `STATE_DB` | `~/.web-ingest/state.db` | SQLite path. |
+| `LOG_LEVEL` | `INFO` | Standard logging level. |
+
+`DEDUP_THRESHOLD` is deliberately configurable but its default matches agentmemory's
+hardcoded 0.7. Changing it away from 0.7 breaks the guarantee in "Supersession safety".
+
+## Testing
+
+The service is tested against a real agentmemory instance where the behaviour under test
+is agentmemory's, and against fakes where it is not.
+
+**Unit — the dedup gate.** The gate is pure and is where a silent bug would corrupt the
+corpus. Tests cover: two identical points collapse to one; two points with genuinely
+different content both survive; the tokeniser matches agentmemory's CJK bigram
+behaviour and its ASCII word-token behaviour; the threshold boundary is respected
+exactly.
+
+The gate's tokeniser must be a faithful reimplementation of agentmemory's
+`jaccardSimilarity` (`src/state/schema.ts:91-143`), including the CJK bigram path, the
+ASCII word-token path with its length filter, and the empty-token-set fallback to
+normalised equality. A gate that tokenises differently from agentmemory would let
+through pairs agentmemory then destroys. The port is small and is pinned by tests that
+compare the two implementations over a fixed corpus of strings.
+
+**Unit — the prefix builder.** Tests assert that memories of one article produce
+different role markers, that the slug is stable for a given title, that the slug is
+reused from the store on re-ingest, and that every prefix token survives agentmemory's
+tokenizer filter (longer than two characters).
+
+**Unit — the store.** Round-trip articles and feeds; verify that an unchanged
+`content_hash` is detected and that a changed one is not.
+
+**Integration — against a real agentmemory.** Start agentmemory with an embedding
+provider, ingest one article with several key points, and assert that all of them come
+back from `memory_smart_search` with `isLatest: true`. This is the test that would have
+caught the supersession problem in the first place, and it is the reason the design
+keeps `mem::remember` as the write path rather than switching to `mem::import`.
+
+**Integration — re-crawl.** Ingest an article, change its text, re-ingest it, and assert
+that the original memories are superseded (`isLatest: false`) rather than duplicated.
+
+**Integration — the whole pipeline.** Run one feed against a local fixture server
+serving a static HTML article and an RSS feed, with a stubbed LLM returning a fixed
+distillation. Assert the exact set of `tools/call` requests issued.
+
+## Open questions
+
+- **Concurrency.** The service writes sequentially today. If write latency becomes the
+  bottleneck, the store's `content_hash` check and the dedup gate both need to be
+  concurrency-safe before writes are parallelised; agentmemory's own lock means the
+  benefit would be limited to overlapping the LLM and fetch stages, not the writes.
+- **Provenance.** `origin` cannot be set to `import` through the public write path.
+  If distinguishing ingested knowledge from agent conclusions becomes important, this
+  needs an agentmemory change.
+- **Article re-ingest on content change.** A changed article produces a fresh set of key
+  points; the old ones are superseded only where the new point is similar enough to
+  trigger the 0.7 threshold. A substantially rewritten article may leave some old
+  points live alongside the new ones. Whether to explicitly retire the previous
+  article's memories is not decided here; it would need the previous `memory_ids` from
+  the store and a `mem::forget` call, which this design does not perform.
