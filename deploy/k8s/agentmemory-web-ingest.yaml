@@ -27,15 +27,17 @@ data:
   # two when more than one is present.
   config.toml: |
     [agentmemory]
-    url = "http://agentmemory.agentmemory.svc.cluster.local:3111"
+    # agentmemory runs in the default namespace. The service name is
+    # `agentmemory`; change it here if it is named differently.
+    url = "http://agentmemory.default.svc.cluster.local:3111"
     project = "web-knowledge"
-    secret_file = "/run/secrets/agentmemory-secret"
+    secret_file = "/etc/secrets/agentmemory-secret"
 
     [llm]
     base_url = "https://api.example.com/v1"
     model = "gpt-4o-mini"
     timeout = 120
-    api_key_file = "/run/secrets/llm-api-key"
+    api_key_file = "/etc/secrets/llm-api-key"
 
     [ingest]
     # Feeds are an import source, not the subscription list. The SQLite store
@@ -49,7 +51,7 @@ data:
     dir = "/var/lib/agentmemory-web-ingest"
 
     [web]
-    token_file = "/run/secrets/web-token"
+    token_file = "/etc/secrets/web-token"
 
     [logging]
     level = "INFO"
@@ -139,12 +141,20 @@ spec:
               mountPath: /etc/agentmemory-web-ingest
               readOnly: true
             - name: secrets
-              mountPath: /run/secrets
+              mountPath: /etc/secrets
               readOnly: true
             - name: state
               mountPath: /var/lib/agentmemory-web-ingest
             - name: tmp
               mountPath: /tmp
+            # Kubernetes mounts the service account token into
+            # /var/run/secrets/kubernetes.io. On a Debian image /var/run is a
+            # symlink to /run, so the kubelet actually creates the directory
+            # under /run — and with a read-only root filesystem that mkdir
+            # fails, and the container never starts. A writable emptyDir at
+            # /var/run gives it somewhere to put it.
+            - name: var-run
+              mountPath: /var/run
           # Liveness asks only whether the process is alive. It must not depend
           # on agentmemory: a liveness failure restarts the pod, and
           # restarting does nothing to an agentmemory that is down.
@@ -195,6 +205,10 @@ spec:
         # runtime needs is provided explicitly.
         - name: tmp
           emptyDir: {}
+        # Where the kubelet puts the service account token. See the mount
+        # above: without this the container cannot start at all.
+        - name: var-run
+          emptyDir: {}
 ---
 apiVersion: v1
 kind: Service
@@ -204,10 +218,16 @@ metadata:
   labels:
     app.kubernetes.io/name: agentmemory-web-ingest
 spec:
-  type: ClusterIP
+  # NodePort so the page is reachable from outside the cluster. The page
+  # requires a token, so publishing the port is safe — see "Authentication"
+  # in the README.
+  type: NodePort
   selector:
     app.kubernetes.io/name: agentmemory-web-ingest
   ports:
     - name: web
       port: 8787
       targetPort: web
+      # The port on the node. 30000-32767 is the range Kubernetes allocates
+      # from; 30887 is inside it. Change it if it is taken on the cluster.
+      nodePort: 30887
