@@ -61,5 +61,60 @@ def test_content_joins_prefix_and_text():
     )
 
 
+def test_content_carries_the_source_url():
+    """The URL is in the body, so a reader can find the original."""
+    content = content_for(
+        "bge-guide", "pt1", "The article says.", "https://example.com/post"
+    )
+
+    assert "https://example.com/post" in content
+
+
+def test_content_without_a_url_has_no_url_marker():
+    content = content_for("bge-guide", "pt1", "The article says.")
+
+    assert "http" not in content
+
+
+def test_the_url_does_not_dominate_the_similarity_score():
+    """The URL is one token to agentmemory's tokeniser.
+
+    An earlier design kept the URL out of the content because a URL shared by
+    every key point pushed the sibling points' similarity over the
+    supersession threshold. That was measured against points of about 150
+    characters, where the URL was a third of the text. The points are now
+    800-1500 characters, so the URL is a token among fifty and cannot
+    dominate. This asserts the assumption still holds.
+    """
+    from agentmemory_web_ingest.jaccard import jaccard_similarity, jaccard_tokens
+
+    url = "https://www.cnblogs.com/east4ming/p/23849555"
+    assert len(jaccard_tokens(url)) == 1
+
+    point = (
+        "Use Cache-Aside as the default read/write pattern: on reads, check "
+        "Redis first, fall back to MySQL on a miss, then populate the cache; "
+        "on writes, update MySQL and delete the key after commit. The delete "
+        "must not run inside the transaction, because the transaction has not "
+        "committed yet and a concurrent reader can repopulate the stale value "
+        "before the commit lands, which is the most common cache-aside bug."
+    )
+    other = (
+        "Implement delayed double delete for the write path: delete the Redis "
+        "key, commit the MySQL transaction, then delete again after a short "
+        "delay. The second delete catches the value a racing reader wrote "
+        "back, so the sleep is not optional and has to exceed the cache round "
+        "trip rather than being a round number."
+    )
+
+    without = jaccard_similarity(point, other)
+    with_url = jaccard_similarity(
+        f"{point} 原文: {url}", f"{other} 原文: {url}"
+    )
+
+    assert with_url < 0.7
+    assert with_url - without < 0.1
+
+
 def test_role_index_is_part_of_the_token():
     assert "pt2" in build_prefix("slug", "pt2")

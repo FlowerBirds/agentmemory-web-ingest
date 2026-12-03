@@ -16,12 +16,13 @@ DEFAULT_STATE_DIR_NAME = ".agentmemory-web-ingest"
 DEFAULT_AGENTMEMORY_URL = "http://127.0.0.1:3111"
 DEFAULT_AGENTMEMORY_PROJECT = "web-knowledge"
 DEFAULT_DEDUP_THRESHOLD = 0.7
-DEFAULT_MIN_POINTS = 1
-DEFAULT_MAX_POINTS = 8
+DEFAULT_MIN_POINTS = 2
+DEFAULT_MAX_POINTS = 5
 DEFAULT_MIN_TEXT_CHARS = 500
 DEFAULT_MAX_HTML_BYTES = 5242880
 DEFAULT_FETCH_TIMEOUT = 30
 DEFAULT_LLM_TIMEOUT = 120
+DEFAULT_LLM_REASONING_SPLIT = True
 DEFAULT_MAX_WRITE_ATTEMPTS = 3
 DEFAULT_MAX_FEED_FAILURES = 10
 DEFAULT_MAX_ARTICLES_PER_CYCLE = 20
@@ -37,14 +38,17 @@ MEMORY_TYPES = ("pattern", "preference", "architecture", "bug", "workflow", "fac
 ENV_BY_KEY: dict[str, dict[str, str]] = {
     "agentmemory": {
         "url": "AGENTMEMORY_URL",
+        "secret": "AGENTMEMORY_SECRET",
         "secret_file": "AGENTMEMORY_SECRET_FILE",
         "project": "AGENTMEMORY_PROJECT",
     },
     "llm": {
         "base_url": "LLM_BASE_URL",
+        "api_key": "LLM_API_KEY",
         "api_key_file": "LLM_API_KEY_FILE",
         "model": "LLM_MODEL",
         "timeout": "LLM_TIMEOUT",
+        "reasoning_split": "LLM_REASONING_SPLIT",
     },
     "ingest": {
         "feeds": "WEB_INGEST_FEEDS",
@@ -66,6 +70,7 @@ ENV_BY_KEY: dict[str, dict[str, str]] = {
     "web": {
         "host": "WEB_INGEST_WEB_HOST",
         "port": "WEB_INGEST_WEB_PORT",
+        "token": "WEB_INGEST_WEB_TOKEN",
         "token_file": "WEB_INGEST_WEB_TOKEN_FILE",
     },
     "logging": {
@@ -73,10 +78,15 @@ ENV_BY_KEY: dict[str, dict[str, str]] = {
     },
 }
 
-# Settings whose value is a secret and therefore may not appear in the TOML
-# file. They are rejected as unknown keys, which produces a startup error
-# naming the file and the key.
-SECRET_ONLY_KEYS = {
+# Settings whose value is a secret. The TOML file may carry them inline — a
+# local deployment keeps one file with everything in it — and so may the
+# environment, under the variable named in ENV_BY_KEY.
+#
+# Each of these has a matching *_FILE key: a file whose contents are the
+# secret. The file form keeps the top precedence (file > environment > the
+# inline value in the TOML file), because a mounted secret file is the form
+# that does not leak into `docker inspect` or `kubectl describe pod`.
+SECRET_KEYS = {
     ("agentmemory", "secret"),
     ("llm", "api_key"),
     ("web", "token"),
@@ -96,6 +106,7 @@ class Settings:
     llm_api_key: str
     llm_model: str
     llm_timeout: int
+    llm_reasoning_split: bool = True
     feeds: list[str] = field(default_factory=list)
     feed_poll_interval: int = DEFAULT_FEED_POLL_INTERVAL
     dedup_threshold: float = DEFAULT_DEDUP_THRESHOLD
@@ -113,6 +124,11 @@ class Settings:
     web_port: int = DEFAULT_WEB_PORT
     web_token: str | None = None
     log_level: str = DEFAULT_LOG_LEVEL
+    # Where each setting's value came from, keyed by its environment
+    # variable name: "environment", "file: <path>", or "default". The
+    # `config` command prints this so an operator can see what the process
+    # actually resolved without reading every source.
+    origins: dict[str, str] = field(default_factory=dict)
 
 
 def _default_state_dir() -> str:
@@ -196,12 +212,7 @@ def _load_file(path: str, errors: list[str]) -> dict[str, Any]:
             errors.append(f"{path}: [{section}] must be a table")
             continue
         for key in keys:
-            if (section, key) in SECRET_ONLY_KEYS:
-                errors.append(
-                    f"{path}: [{section}].{key} must not be set in the configuration file; "
-                    f"use the matching *_FILE environment variable instead"
-                )
-            elif key not in ENV_BY_KEY[section]:
+            if key not in ENV_BY_KEY[section]:
                 errors.append(f"{path}: unknown key [{section}].{key}")
     return data
 
@@ -216,6 +227,17 @@ def _merged(section: str, key: str, file_data: dict[str, Any]) -> tuple[Any, str
     if isinstance(table, dict) and key in table:
         return table[key], "file"
     return None, "default"
+
+
+def _origin_label(origin: str, config_path: str | None) -> str:
+    """Turn an internal origin into what the `config` command prints.
+
+    A value from the file names the file, because that is what an operator
+    needs to see: which file to edit.
+    """
+    if origin == "file":
+        return f"file: {config_path}" if config_path else "file"
+    return origin
 
 
 def resolve_state_db_path(
@@ -265,17 +287,25 @@ def _load(require_llm: bool, environ: dict[str, str] | None = None) -> Settings:
 
     errors: list[str] = []
     file_data: dict[str, Any] = {}
+    # Where each setting came from, keyed by its environment variable name.
+    # The `config` command prints this.
+    origins: dict[str, str] = {}
 
     config_path = os.environ.get("WEB_INGEST_CONFIG")
     if config_path:
         file_data = _load_file(config_path, errors)
 
+    def record(section: str, key: str, origin: str) -> None:
+        origins[ENV_BY_KEY[section][key]] = _origin_label(origin, config_path)
+
     def get(section: str, key: str, default: Any) -> Any:
-        value, _origin = _merged(section, key, file_data)
+        value, origin = _merged(section, key, file_data)
+        record(section, key, origin)
         return default if value is None else value
 
     def get_int(section: str, key: str, default: int) -> int:
         value, origin = _merged(section, key, file_data)
+        record(section, key, origin)
         if value is None:
             return default
         if origin == "environment":
@@ -289,6 +319,7 @@ def _load(require_llm: bool, environ: dict[str, str] | None = None) -> Settings:
 
     def get_float(section: str, key: str, default: float) -> float:
         value, origin = _merged(section, key, file_data)
+        record(section, key, origin)
         if value is None:
             return default
         if origin == "environment":
@@ -301,26 +332,70 @@ def _load(require_llm: bool, environ: dict[str, str] | None = None) -> Settings:
             return default
 
     def get_str(section: str, key: str, default: str) -> str:
-        value, _origin = _merged(section, key, file_data)
+        value, origin = _merged(section, key, file_data)
+        record(section, key, origin)
         return default if value is None else str(value)
 
-    # Secrets: the environment variable, else the *_FILE.
-    def get_secret(env_name: str, file_key: tuple[str, str]) -> str | None:
-        file_value, _origin = _merged(file_key[0], file_key[1], file_data)
+    def get_bool(section: str, key: str, default: bool) -> bool:
+        value, origin = _merged(section, key, file_data)
+        record(section, key, origin)
+        if value is None:
+            return default
+        if isinstance(value, bool):
+            return value
+        text = str(value).strip().lower()
+        if text in ("true", "1", "yes", "on"):
+            return True
+        if text in ("false", "0", "no", "off"):
+            return False
+        errors.append(
+            f"{ENV_BY_KEY[section][key]}: {value!r} is not a boolean "
+            f"(use true or false)"
+        )
+        return default
+
+    # Secrets, in descending precedence: the *_FILE, then the environment
+    # variable, then the inline value in the TOML file.
+    #
+    # The file form wins because a mounted secret file is the one that does
+    # not leak into `docker inspect` or `kubectl describe pod`, so a
+    # deployment that sets both means the mounted file.
+    def get_secret(
+        env_name: str, file_key: tuple[str, str], inline_key: tuple[str, str]
+    ) -> str | None:
+        file_value, file_origin = _merged(file_key[0], file_key[1], file_data)
         if file_value is not None:
+            origins[env_name] = _origin_label(file_origin, config_path)
             return _read_secret_file(str(file_value), env_name, errors)
+
         raw = os.environ.get(env_name)
-        if raw is None:
+        if raw is not None:
+            origins[env_name] = "environment"
+            value = raw.strip()
+            if not value:
+                errors.append(f"{env_name}: is empty")
+                return None
+            return value
+
+        inline, inline_origin = _merged(inline_key[0], inline_key[1], file_data)
+        if inline is None:
             return None
-        value = raw.strip()
+        origins[env_name] = _origin_label(inline_origin, config_path)
+        value = str(inline).strip()
         if not value:
             errors.append(f"{env_name}: is empty")
             return None
         return value
 
-    agentmemory_secret = get_secret("AGENTMEMORY_SECRET", ("agentmemory", "secret_file"))
-    llm_api_key = get_secret("LLM_API_KEY", ("llm", "api_key_file"))
-    web_token = get_secret("WEB_INGEST_WEB_TOKEN", ("web", "token_file"))
+    agentmemory_secret = get_secret(
+        "AGENTMEMORY_SECRET", ("agentmemory", "secret_file"), ("agentmemory", "secret")
+    )
+    llm_api_key = get_secret(
+        "LLM_API_KEY", ("llm", "api_key_file"), ("llm", "api_key")
+    )
+    web_token = get_secret(
+        "WEB_INGEST_WEB_TOKEN", ("web", "token_file"), ("web", "token")
+    )
 
     if agentmemory_secret is None:
         errors.append(
@@ -377,6 +452,8 @@ def _load(require_llm: bool, environ: dict[str, str] | None = None) -> Settings:
     if llm_timeout <= 0:
         errors.append(f"LLM_TIMEOUT: {llm_timeout} must be > 0")
 
+    llm_reasoning_split = get_bool("llm", "reasoning_split", DEFAULT_LLM_REASONING_SPLIT)
+
     max_write_attempts = get_int(
         "ingest", "max_write_attempts", DEFAULT_MAX_WRITE_ATTEMPTS
     )
@@ -432,6 +509,7 @@ def _load(require_llm: bool, environ: dict[str, str] | None = None) -> Settings:
         llm_api_key=llm_api_key or "",
         llm_model=llm_model,
         llm_timeout=llm_timeout,
+        llm_reasoning_split=llm_reasoning_split,
         feeds=feeds,
         feed_poll_interval=feed_poll_interval,
         dedup_threshold=dedup_threshold,
@@ -449,4 +527,5 @@ def _load(require_llm: bool, environ: dict[str, str] | None = None) -> Settings:
         web_port=web_port,
         web_token=web_token,
         log_level=log_level,
+        origins=origins,
     )

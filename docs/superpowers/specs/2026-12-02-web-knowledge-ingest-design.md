@@ -94,12 +94,12 @@ the distributions.
 | D1 | Write via MCP Streamable HTTP (`POST /agentmemory/mcp`) | Same underlying function as REST `/remember`, but language-agnostic and accepts comma-separated `concepts`/`files` strings. Requires agentmemory >= 0.9.34. |
 | D2 | Co-located with agentmemory (direct `127.0.0.1:3111`) | The REST port binds loopback only (`src/cli/compose-project.ts:344`), so cross-host access must go through the viewer proxy, which has a 10 s upstream timeout (`src/viewer/server.ts:483`) that is too tight for a cold embedding provider. |
 | D3 | Every write uses `mem::remember` (via `tools/call`) | Keeps supersession, TTL, auditing and `origin` stamping identical to agent-authored memories. The `/import` bulk path is deliberately not used: it bypasses supersession and cannot coexist with `/remember` for the same corpus. |
-| D4 | 3-8 key points per article, plus one summary | Fine-grained retrieval without flooding the index. Beyond ~8 the within-article similarity rises and the deduplication gate starts discarding real content. |
-| D5 | Source URL goes in `concepts`, not in `content` | Measured: a URL in `content` is identical text shared by every key point and pushes within-article Jaccard above the 0.7 supersession threshold, destroying sibling points. See "Supersession safety". |
+| D4 | 2-5 key points per article, plus one summary | Fewer, richer points beat many thin ones. The corpus exists to serve a coding agent: a point of 150 characters that restates a conclusion is worth nothing, while a point of 1000 characters carries the API names, the code and the design reasoning an agent needs. Measured: the same article produced points of 107-136 characters under the old wording and 949-1019 characters under the current one. The deduplication gate is unaffected — the similarity between the sibling points measured 0.150, against a threshold of 0.7. |
+| D5 | The source URL goes in both the `concepts` and the `content` | The URL was kept out of the `content` because it is identical text shared by every key point, and at the time the points were about 150 characters, so the URL was a third of the text and pushed the within-article Jaccard over the 0.7 supersession threshold. The points are now 800-1500 characters, and the URL is a single token to agentmemory's tokeniser, so it cannot dominate the comparison. Measured: adding the URL moved the similarity from 0.145 to 0.168, against a threshold of 0.7. The `concepts` keep the `source:<url>` convention, so nothing is lost on the search side. See "Supersession safety". |
 | D6 | Every memory carries a prefix identifying its article and role | The prefix lets a re-crawl find and supersede its own predecessor, and separates sibling points on ASCII bodies. It cannot separate siblings on CJK bodies — see "Root cause". |
 | D7 | A local deduplication gate runs before writing, and is the primary separation mechanism | Measured: no prefix scheme can separate two key points whose CJK bodies are near-identical, because agentmemory tokenises CJK as character bigrams. The gate guarantees the invariant that agentmemory does not. |
 | D8 | The LLM is used for distillation only | agentmemory already owns summarisation and consolidation for its own observations. Two LLM pipelines over the same corpus produce conflicting abstractions. |
-| D9 | Configuration comes from environment variables and an optional TOML file; the file may not hold secrets | A container's configuration is assembled from several places — a mounted config file, one environment variable per secret, a volume for the state. A TOML file is the right home for a deployment's shape; the environment is the right home for what differs per process and for secret injection. Secrets are excluded from the file so it stays safe to commit, mount from a ConfigMap, or read while debugging. Parsed with `tomllib`, which is stdlib from 3.11 — no new dependency. |
+| D9 | Configuration comes from environment variables and an optional TOML file; a secret may be given in any of the three | A container's configuration is assembled from several places — a mounted config file, one environment variable per secret, a volume for the state. A TOML file is the right home for a deployment's shape; the environment is the right home for what differs per process and for secret injection. A secret may also be written inline in the TOML file, which is the convenient form for a local deployment where one file holds everything. The `*_file` form takes precedence over both, because a mounted secret file is the one that does not leak into `docker inspect` or `kubectl describe pod`. Parsed with `tomllib`, which is stdlib from 3.11 — no new dependency. |
 | D10 | The state directory is configured separately from the state file | A container needs exactly one volume mounted. Separating the directory from the file name means one volume covers the database and anything added later, while a developer can still point a single variable at an exact path. |
 | D11 | Manually submitted URLs are not persisted | The operator has the URL in hand and wants it ingested now; the content ends up in agentmemory, which is the durable store. A local record of the request would be a second, redundant copy that no one reads. The consequence is accepted deliberately: submitting the same URL twice writes two memory sets, and the second does not supersede the first, because the slug is re-derived from the title each time rather than reused from the store. Feed articles keep the full local record, because for them the store is what makes an unchanged article skippable. |
 | D12 | The web page is a single page served over loopback, with no framework beyond the standard library | The page has one input and one result. A framework would add a dependency and a build step to a service whose point is that it is a small producer. `http.server` with `ThreadingHTTPServer` is enough. The cost is that the HTML is assembled by string formatting, which is acceptable at this size and is contained in one module. |
@@ -143,7 +143,7 @@ only stateful component is the store.
 | Module | Responsibility | Depends on |
 |---|---|---|
 | `feedreader` | Fetch and parse RSS/Atom into `FeedEntry(title, link, published, guid)` | network |
-| `fetcher` | HTTP GET a URL, return raw HTML; enforces timeout, size cap, content-type; pins the connection to the validated address and re-checks every redirect hop | network, urlguard |
+| `fetcher` | HTTP GET a URL, return the body; `fetch_html` accepts HTML and `fetch_feed` accepts XML; both enforce timeout, size cap and content-type; pin the connection to the validated address and re-check every redirect hop | network, urlguard |
 | `extractor` | HTML → clean main text + title + canonical URL | `trafilatura` |
 | `distiller` | main text → `Distillation(summary, points[], concepts[], topics[])` | LLM client |
 | `dedupgate` | `Distillation` → filtered `Distillation`; drops points too similar to a sibling | none (pure) |
@@ -247,25 +247,106 @@ call.
 
 ### Per-article ingestion
 
-1. **Select.** The scheduler produces a list of `FeedEntry` objects to process: new feed
-   items (GUID unseen in the store). Manual requests come from the CLI or the web page
-   and bypass this step entirely — they name their own single URL.
+1. **Select.** The scheduler produces a list of `FeedEntry` objects to process: feed items
+   whose URL is not in the store. Manual requests come from the CLI or the web page
+   and bypass this step entirely — they name their own single URL, and they are always
+   processed.
+
+   The check is on the URL, not on the feed's GUID. A feed lists its recent articles on
+   every poll, so most of what it returns has been seen; without the check every cycle
+   re-reads and re-distils the whole feed, at an LLM call per article per cycle.
+
+   The check is on the URL rather than on the content hash because the content hash is
+   only known after the article has been fetched and extracted — by which time the
+   LLM call has been spent. The URL is known from the feed alone.
+
+   A URL in the store is final, whether the article was ingested or judged irrelevant.
+   Re-reading it would reach the same conclusion at the same cost.
+
+   A skipped article does not use up the cycle's quota: the limit is on the work done,
+   not on the entries looked at, so a feed full of old articles cannot starve the new
+   ones.
+
+   An article syndicated to two feeds is one article. It is processed once, and the
+   second feed's copy is skipped — writing it twice would write the memories twice, and
+   the second write would supersede the first.
 2. **Fetch.** `fetcher` GETs the entry link. Rejects non-HTML content types and bodies
    above `WEB_INGEST_MAX_HTML_BYTES` (default 5 MB). Retries transient failures with backoff;
    permanent failures (404, 410, 403) are recorded and skipped.
+
+   The feed itself is fetched by `fetch_feed`, not `fetch_html`. A feed is XML —
+   `application/xml`, `application/rss+xml` or `application/atom+xml` — so a
+   fetcher that accepts only `text/html` cannot read a feed at all, and the
+   subscription list, which is the primary input of the service, is built on
+   feeds. The two share the guard, the timeout, the size cap and the redirect
+   re-check; only the accepted content types differ.
 3. **Extract.** `extractor` returns `{title, canonical_url, text}`. When
    `trafilatura` yields too little text (< `WEB_INGEST_MIN_TEXT_CHARS`, default 500), the article is
    skipped as low-value rather than distilled into noise.
 4. **Distil.** `distiller` sends the text to the LLM with a fixed prompt and a strict
    output schema. The prompt asks for:
-   - `summary`: 3-6 sentences capturing the article's argument and outcome.
-   - `points`: 3-8 self-contained key points, each 1-3 sentences, each stating a fact
-     that stands alone without the surrounding article.
-   - `topics`: 3-6 topic tags for the article as a whole.
+   - `summary`: 3-6 sentences capturing the article's argument, its design decisions
+     and the outcome.
+   - `points`: 2-5 key points for an engineer who will apply the knowledge later. Each
+     is a self-contained technical write-up of 800-1500 characters that preserves the
+     technical substance: the concrete API, function and class names, the essential code
+     snippet inline when the article has one, the reasoning behind a design, and any
+     pitfall, limitation or comparison the article states.
+   - `topics`: 3-6 topic tags describing what the article is about, in the
+     article's own language.
+   - `concepts`: the technology stack — the programming languages, frameworks,
+     middleware, datastores, platforms and protocols the article involves, in
+     canonical lowercase names.
+
+   The summary, the points and the topics are written in the article's own
+   language: a Chinese article is summarised in Chinese, an English article in
+   English. The corpus is read by the engineer who wrote the article, and an
+   English summary of a Chinese article has to be translated before it can be
+   used — and the translation loses the precise wording that made the point
+   worth keeping. Identifiers, code, API names and configuration keys are
+   never translated: a Java method is `removeById`, and a MySQL setting is
+   `innodb_buffer_pool_size`.
+
+   The `concepts` are the exception, and deliberately so: they are the
+   technology stack, whose names have a canonical spelling in English
+   (`spring-boot`, `mysql`), and that is what an engineer searches for.
+
+   The point length is expressed in characters, and Chinese carries more
+   meaning per character than English, so a Chinese point of 500-800
+   characters carries what an English point of 800-1500 does. The prompt says
+   so explicitly, because the model otherwise measures the Chinese point
+   against the English number and comes out short.
    - `type`: one of agentmemory's memory types — `pattern`, `preference`,
      `architecture`, `bug`, `workflow`, `fact`.
+   - `relevant`: whether the article is about software development at all.
+
+   The relevance check is part of the same call, not a separate one: the
+   model judges the article and distils it in one response, so an irrelevant
+   article costs no more LLM work than a relevant one.
+
+   The corpus exists to serve a coding agent, so an article about the
+   author's holiday, a year in review, or the state of the industry is noise
+   in it. The prompt lists what counts as relevant — languages, frameworks,
+   datastores, infrastructure, architecture, testing, engineering practice,
+   AI as engineering — and what does not, and tells the model to prefer
+   "relevant" when it is unsure: a false negative costs a good article, a
+   false positive costs one entry.
+
+   An irrelevant article is reported as `skipped`, not `failed`. It was read
+   and understood; it simply is not worth keeping, and a failure would count
+   against the feed.
    The response is parsed strictly; a malformed response fails the article rather than
-   writing a partial memory set.
+   writing a partial memory set. A missing `concepts` is tolerated — the article still
+   has a usable summary and points.
+
+   The points' wording matters more than it looks. An earlier version asked for points
+   that "stand alone without the surrounding article", and the model read that as
+   licence to strip the context: the points came back as short paraphrases with the
+   code, the API names and the design reasoning all removed. Measured on the same
+   article, that wording produced points of 107–136 characters and no code; the
+   current wording produces points of 347–442 characters with the code reproduced
+   inline. The corpus exists to serve a coding agent, so a point that has lost its
+   technical substance is worth nothing.
 5. **Deduplicate.** `dedupgate` computes pairwise similarity over the distilled points
    using the same tokenisation agentmemory uses, and drops any point whose similarity to
    an earlier point exceeds `WEB_INGEST_DEDUP_THRESHOLD` (0.7). Dropped points are reported, not
@@ -284,7 +365,7 @@ The summary memory:
 |---|---|
 | `content` | `[web <topic-slug> summary] <summary text>` |
 | `type` | The LLM-chosen type |
-| `concepts` | Article topics + `source:<canonical-url>` + `kind:summary` |
+| `concepts` | Article technology stack + topics + `source:<canonical-url>` + `kind:summary` |
 | `files` | empty |
 
 Each key-point memory:
@@ -293,7 +374,7 @@ Each key-point memory:
 |---|---|
 | `content` | `[web <topic-slug> pt<n>] <point text>` |
 | `type` | The LLM-chosen type |
-| `concepts` | Article topics + `source:<canonical-url>` + `kind:point` |
+| `concepts` | Article technology stack + topics + `source:<canonical-url>` + `kind:point` |
 | `files` | empty |
 
 `files` is deliberately empty: agentmemory treats `files` as file paths and builds
@@ -457,6 +538,21 @@ Two conclusions drove the design:
    reached 0.6707 — under the threshold, but with too little margin to rely on. Three
    tokens reach 0.6395 with usable margin.
 
+> **Superseded — the URL now goes in the content too.** The measurement above used
+> three key points that shared one identical body, which is the worst case: the
+> bodies alone score 1.0000, and no prefix or URL can help. The prompt no longer
+> produces that. It asks for points that are genuinely distinct and each carries
+> the article's own technical substance, and the measured similarity between the
+> sibling points of a real article is 0.150. The URL is a single token to
+> agentmemory's tokeniser, and the points are 800-1500 characters, so adding it
+> moved the score from 0.145 to 0.168 — against a threshold of 0.7.
+>
+> The reader is the reason: a memory that names its source can be followed back
+> to the article. The `concepts` keep the `source:<url>` convention, so the
+> search side is unchanged. `test_the_url_does_not_dominate_the_similarity_score`
+> asserts the assumption, so a future change to the point length cannot quietly
+> reintroduce the failure.
+
 Re-crawl behaviour, same point with the same prefix and a small edit:
 
 | Scheme | Re-crawl similarity | Result |
@@ -575,27 +671,39 @@ service refuses to start without `AGENTMEMORY_SECRET`. A service holding a write
 credential should not fall back to an open interface when a configuration is
 missing; the failure has to be loud at startup rather than silent in production.
 
-The token is supplied through the environment or a file, like the other secrets:
+The token is supplied through the environment, a file, or inline, like the other secrets:
 
-| Setting | Environment | File | TOML |
-|---|---|---|---|
-| The web token | `WEB_INGEST_WEB_TOKEN` | `WEB_INGEST_WEB_TOKEN_FILE` | `web.token_file` |
+| Setting | Environment | File | TOML (inline) | TOML (file) |
+|---|---|---|---|---|
+| The web token | `WEB_INGEST_WEB_TOKEN` | `WEB_INGEST_WEB_TOKEN_FILE` | `web.token` | `web.token_file` |
 
-**The token may not appear in the TOML file.** `web.token` is rejected as an unknown
-key, for the same reason `[llm].api_key` is: the configuration file is meant to be
-safe to commit, to mount from a ConfigMap, and to read while debugging. A token is
-a credential.
+**The token may appear inline in the TOML file.** `web.token` is accepted, for the
+same reason `[llm].api_key` is: a local deployment keeps one file with the whole
+configuration in it, and requiring the operator to split the secrets out into a
+second file is a ceremony that buys nothing on a machine they own. The inline form
+stores the value in plain text, so a file carrying real values should not be
+committed — which is why the shipped `config.toml.example` has no values in it.
+
+The file form still exists, and still wins over the other two, because a mounted
+secret file is the form that does not leak into `docker inspect` or `kubectl
+describe pod`. That is what a container deployment uses.
 
 **The token is compared in constant time.** A plain `==` on a secret leaks its
 prefix through timing. The comparison uses `hmac.compare_digest`.
 
-**The token is stored in a file with restrictive permissions, and the service
-generates one when it is not provided.** A token long enough to be unguessable is
-not something an operator should have to invent. When `web` starts without a token,
-it generates a 32-byte random token, writes it to
-`<state_dir>/web-token` with mode `0600`, and prints the path. The operator reads it
-to log in. Generating one rather than refusing to start keeps the "always
-authenticated" rule without adding a step that produces a weak token.
+**The token must be supplied.** A token long enough to be unguessable is not
+something an operator should have to invent, but the service does not invent one
+either: `generate_token()` exists in `auth.py` and is not called from anywhere in
+the service. The operator supplies the token through the environment, a
+`*_FILE`, or inline in the TOML file, and reads it back from wherever they put it.
+
+> This is a gap between the design and the implementation. The design says the
+> service generates a token into `<state_dir>/web-token` with mode `0600` when
+> none is supplied; the code does not. Either the generation is implemented or
+> the design is amended — the current behaviour is that `run --with-web` starts
+> with an empty token, and `check_token` rejects every supplied token against it
+> (`hmac.compare_digest` against an empty expected value never matches), so the
+> page is unreachable. The scheduler is unaffected.
 
 #### Logging in
 
@@ -1028,7 +1136,7 @@ environment or from a mounted file:
 | `WEB_INGEST_CONFIG` | Optional TOML configuration file |
 
 A configuration file may be mounted and pointed at with `WEB_INGEST_CONFIG`. It
-carries the deployment's shape and never a secret — see "Secrets".
+carries the deployment's shape, and may carry secrets inline — see "Secrets".
 
 ### Running it
 
@@ -1348,8 +1456,8 @@ feeds = [
 ]
 feed_poll_interval = 1800
 dedup_threshold = 0.7
-min_points = 1
-max_points = 8
+min_points = 2
+max_points = 5
 
 [state]
 dir = "/var/lib/agentmemory-web-ingest"
@@ -1383,19 +1491,19 @@ there is never a question of which source wins for a given setting:
 | Environment variable | TOML key | Default | Meaning |
 |---|---|---|---|
 | `AGENTMEMORY_URL` | `agentmemory.url` | `http://127.0.0.1:3111` | agentmemory REST base. The MCP endpoint is `<base>/agentmemory/mcp`. |
-| `AGENTMEMORY_SECRET` | — (environment only) | — | **Required.** Bearer token for the MCP endpoint. |
-| `AGENTMEMORY_SECRET_FILE` | `agentmemory.secret_file` | — | Path to a file holding the bearer token. |
+| `AGENTMEMORY_SECRET` | `agentmemory.secret` | — | **Required.** Bearer token for the MCP endpoint. |
+| `AGENTMEMORY_SECRET_FILE` | `agentmemory.secret_file` | — | Path to a file holding the bearer token. Wins over the other two forms. |
 | `AGENTMEMORY_PROJECT` | `agentmemory.project` | `web-knowledge` | `project` value set on every written memory. |
 | `LLM_BASE_URL` | `llm.base_url` | — | OpenAI-compatible endpoint base for the distillation LLM. |
-| `LLM_API_KEY` | — (environment only) | — | Key for the distillation LLM. |
-| `LLM_API_KEY_FILE` | `llm.api_key_file` | — | Path to a file holding the distillation LLM key. |
+| `LLM_API_KEY` | `llm.api_key` | — | Key for the distillation LLM. |
+| `LLM_API_KEY_FILE` | `llm.api_key_file` | — | Path to a file holding the distillation LLM key. Wins over the other two forms. |
 | `LLM_MODEL` | `llm.model` | — | Model id for the distillation LLM. |
 | `LLM_TIMEOUT` | `llm.timeout` | `120` | Per-request timeout for the distillation LLM, seconds. |
 | `WEB_INGEST_FEEDS` | `ingest.feeds` | — | Feeds imported at startup. See "Feed sources" below. |
 | `WEB_INGEST_FEED_POLL_INTERVAL` | `ingest.feed_poll_interval` | `1800` | Seconds between polls of each feed. A per-feed override on the subscription takes precedence. |
 | `WEB_INGEST_DEDUP_THRESHOLD` | `ingest.dedup_threshold` | `0.7` | Within-article point similarity threshold. Must match agentmemory's. |
-| `WEB_INGEST_MIN_POINTS` | `ingest.min_points` | `1` | Minimum key points after dedup; below this the article is skipped. |
-| `WEB_INGEST_MAX_POINTS` | `ingest.max_points` | `8` | Maximum key points per article. |
+| `WEB_INGEST_MIN_POINTS` | `ingest.min_points` | `2` | Minimum key points after dedup; below this the article is skipped. |
+| `WEB_INGEST_MAX_POINTS` | `ingest.max_points` | `5` | Maximum key points per article. |
 | `WEB_INGEST_MIN_TEXT_CHARS` | `ingest.min_text_chars` | `500` | Minimum extracted text length. |
 | `WEB_INGEST_MAX_HTML_BYTES` | `ingest.max_html_bytes` | `5242880` | Maximum article body size. |
 | `WEB_INGEST_FETCH_TIMEOUT` | `ingest.fetch_timeout` | `30` | Per-request timeout for article fetches, seconds. |
@@ -1406,8 +1514,8 @@ there is never a question of which source wins for a given setting:
 | `WEB_INGEST_STATE_DB` | `state.db` | `state.db` inside the state directory | SQLite file name. Absolute paths override the state directory and are used as-is. |
 | `WEB_INGEST_WEB_HOST` | `web.host` | `127.0.0.1` | Address the web page binds to. The container image sets `0.0.0.0`. |
 | `WEB_INGEST_WEB_PORT` | `web.port` | `8787` | Port for the web page. |
-| `WEB_INGEST_WEB_TOKEN` | — (environment only) | — | Bearer token for the web page. **Required** unless the service generates one. |
-| `WEB_INGEST_WEB_TOKEN_FILE` | `web.token_file` | — | Path to a file holding the web token. |
+| `WEB_INGEST_WEB_TOKEN` | `web.token` | — | Bearer token for the web page. **Required** for the page. |
+| `WEB_INGEST_WEB_TOKEN_FILE` | `web.token_file` | — | Path to a file holding the web token. Wins over the other two forms. |
 | `LOG_LEVEL` | `logging.level` | `INFO` | Standard logging level. |
 | `WEB_INGEST_CONFIG` | — (environment only) | — | Path to the TOML configuration file. |
 
@@ -1445,14 +1553,24 @@ warning is logged naming the shadowed variable — the same precedence Docker's 
 `*_FILE` convention uses, and the safer default when a deployment sets both by
 accident.
 
-**The TOML file may not contain a secret value.** `[agentmemory].secret`,
-`[llm].api_key` and `[web].token` are rejected as unknown keys, so a file carrying a
-plaintext credential fails at startup with a message naming the file and the key. The
-file may point at a secret file — `[llm].api_key_file = "/run/secrets/llm_key"` —
-because a path is not a secret. The distinction is deliberate: the configuration file
-is meant to be committed, mounted from a ConfigMap, or readable by anyone debugging
-the deployment, so it must be safe to read. Only the environment and the mounted
-secret files carry values that must not be.
+**The TOML file may contain a secret value.** `[agentmemory].secret`,
+`[llm].api_key` and `[web].token` are accepted. The file may also point at a secret
+file — `[llm].api_key_file = "/run/secrets/llm_key"` — because a path is not a secret.
+
+The inline form exists for the local case: one file holds the whole configuration,
+and splitting the secrets out into a second file is a ceremony that buys nothing on
+a machine the operator owns. The cost is that the value is stored in plain text, so
+a file carrying real values must not be committed. The shipped
+`config.toml.example` therefore carries no values, and the deployment's ConfigMap
+keeps using the `*_file` form.
+
+The three forms are tried in this order, and the first that is present wins:
+
+| Source | Example | Notes |
+|---|---|---|
+| The `*_file` key | `[llm].api_key_file = "/run/secrets/llm_key"` | Highest precedence. The container form. |
+| The environment | `LLM_API_KEY=...` | Beats the inline value in the file. |
+| The inline value | `[llm].api_key = "sk-..."` | The local form. |
 
 A missing or unreadable secret file is a startup error naming the path. An empty one
 is also an error: a truncated Kubernetes secret mount produces an empty file, and

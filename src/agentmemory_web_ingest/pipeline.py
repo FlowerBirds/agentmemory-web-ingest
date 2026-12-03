@@ -7,12 +7,16 @@ sequence cannot land in one path and miss the other.
 from __future__ import annotations
 
 import hashlib
+import logging
+import re
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from agentmemory_web_ingest.config import Settings
 from agentmemory_web_ingest.dedupgate import filter_points
 from agentmemory_web_ingest.prefix import content_for, topic_slug
+
+logger = logging.getLogger(__name__)
 
 
 class Pipeline(Protocol):
@@ -43,15 +47,44 @@ class IngestReport:
     slug: str | None = None
 
 
-def _concepts(topics: list[str], canonical_url: str, kind: str) -> list[str]:
+def _concept_key(name: str) -> str:
+    """A comparison key for a concept name.
+
+    The stack and the topics describe the same technology in different
+    casing and punctuation: "spring-boot" against "Spring Boot". Compared
+    literally they look like two different things, and the concept list ends
+    up carrying both. The key folds the case and the separators so the two
+    are recognised as one name.
+    """
+    return re.sub(r"[^a-z0-9]+", "", name.lower())
+
+
+def _concepts(
+    topics: list[str], concepts: list[str], canonical_url: str, kind: str
+) -> list[str]:
     """Build the concepts list.
 
-    The source URL goes in the concepts and never in the content: a URL in the
-    content is identical text shared by every key point, which pushes the
-    within-article Jaccard above the supersession threshold and destroys the
-    sibling points.
+    The concepts carry the article's technology stack — the languages,
+    frameworks and tools it involves — plus its topics, so that an engineer
+    searching for "spring-boot" or "mysql" finds the article.
+
+    The stack and the topics overlap often: a topic is "Spring Boot" and the
+    stack is "spring-boot". Both are kept, but a name that appears in both is
+    written once, so the list stays a set of names rather than a tally.
+
+    The source URL goes in the concepts as `source:<url>`. It also goes in the
+    content, where a reader can see it; see `prefix.content_for` for why that
+    no longer risks the sibling points superseding each other.
     """
-    return [*topics, f"source:{canonical_url}", f"kind:{kind}"]
+    merged: list[str] = []
+    seen: set[str] = set()
+    for name in [*concepts, *topics]:
+        key = _concept_key(name)
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(name)
+    return [*merged, f"source:{canonical_url}", f"kind:{kind}"]
 
 
 def ingest_url(url: str, settings: Settings, pipeline: Pipeline) -> IngestReport:
@@ -65,6 +98,7 @@ def ingest_url(url: str, settings: Settings, pipeline: Pipeline) -> IngestReport
     except Exception as exc:  # noqa: BLE001 — the report is the contract
         report.status = "failed"
         report.error = str(exc)
+        logger.error("the ingestion failed at the read stage: url=%s error=%s", url, exc)
         return report
 
     report.title = extracted.title
@@ -72,9 +106,32 @@ def ingest_url(url: str, settings: Settings, pipeline: Pipeline) -> IngestReport
     slug = topic_slug(extracted.title)
     report.slug = slug
 
+    # The article was read and understood, and it is not about software. The
+    # corpus exists to serve a coding agent, so an entry about the author's
+    # holiday is noise. This is a skip, not a failure: nothing went wrong.
+    if not distillation.relevant:
+        report.status = "skipped"
+        report.error = "the article is not about software development"
+        logger.info(
+            "skipped as irrelevant: url=%s title=%r", url, extracted.title
+        )
+        return report
+
     points = list(distillation.points)[: settings.max_points]
     kept, dropped = filter_points(points, settings.dedup_threshold)
     report.points_dropped = len(dropped)
+
+    logger.info(
+        "distilled: url=%s title=%r type=%s points=%d kept=%d dropped=%d "
+        "concepts=%s",
+        url,
+        extracted.title,
+        distillation.type,
+        len(points),
+        len(kept),
+        len(dropped),
+        ",".join(distillation.concepts) or "-",
+    )
 
     if len(kept) < settings.min_points:
         report.status = "failed"
@@ -82,30 +139,60 @@ def ingest_url(url: str, settings: Settings, pipeline: Pipeline) -> IngestReport
             f"only {len(kept)} distinct key points survived deduplication, "
             f"minimum is {settings.min_points}"
         )
+        logger.error(
+            "the article was skipped: url=%s kept=%d minimum=%s",
+            url,
+            len(kept),
+            settings.min_points,
+        )
         return report
 
     try:
         summary_id = pipeline.write(
-            content_for(slug, "summary", distillation.summary),
+            content_for(
+                slug, "summary", distillation.summary, extracted.canonical_url
+            ),
             distillation.type,
-            _concepts(distillation.topics, extracted.canonical_url, "summary"),
+            _concepts(
+                distillation.topics,
+                distillation.concepts,
+                extracted.canonical_url,
+                "summary",
+            ),
         )
         report.summary_written = True
         report.memory_ids.append(summary_id)
 
         for index, point in enumerate(kept, start=1):
             memory_id = pipeline.write(
-                content_for(slug, f"pt{index}", point),
+                content_for(slug, f"pt{index}", point, extracted.canonical_url),
                 distillation.type,
-                _concepts(distillation.topics, extracted.canonical_url, "point"),
+                _concepts(
+                    distillation.topics,
+                    distillation.concepts,
+                    extracted.canonical_url,
+                    "point",
+                ),
             )
             report.memory_ids.append(memory_id)
             report.points_written += 1
     except Exception as exc:  # noqa: BLE001 — a partial set is not written back
         report.status = "failed"
         report.error = str(exc)
+        logger.error(
+            "the write failed: url=%s written=%d error=%s",
+            url,
+            len(report.memory_ids),
+            exc,
+        )
         return report
 
+    logger.info(
+        "written: url=%s memories=%d points=%d",
+        url,
+        len(report.memory_ids),
+        report.points_written,
+    )
     return report
 
 
@@ -138,6 +225,7 @@ class PipelineImpl:
             api_key=self.settings.llm_api_key,
             model=self.settings.llm_model,
             timeout=self.settings.llm_timeout,
+            reasoning_split=self.settings.llm_reasoning_split,
         )
 
     def write(self, content: str, memory_type: str, concepts: list[str]) -> str:

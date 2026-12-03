@@ -1,0 +1,159 @@
+# agentmemory-web-ingest — 本地配置示例
+#
+# 用法：
+#
+#   cp config.toml.example config.toml
+#   # 编辑 config.toml，把下面的占位值换成真实值
+#   export WEB_INGEST_CONFIG=./config.toml
+#   agentmemory-web-ingest run --with-web
+#
+# 配置优先级：环境变量 > 本文件 > 内置默认值。
+# 每个键都恰好有一个等价的环境变量，环境变量总是覆盖文件里的值。
+#
+#   优先级：AGENTMEMORY_SECRET > [agentmemory].secret
+#           LLM_API_KEY         > [llm].api_key
+#           WEB_INGEST_WEB_TOKEN > [web].token
+#
+# 秘密有三种给法，按这个顺序生效（先到先得）：
+#
+#   1. *_FILE 指向的文件（内容即秘密，读取时会 strip 掉首尾空白）
+#      agentmemory.secret_file = "./secrets/agentmemory-secret"
+#      llm.api_key_file        = "./secrets/llm-api-key"
+#      web.token_file          = "./secrets/web-token"
+#      —— 容器部署推荐这种，密钥不进 docker inspect / kubectl describe pod。
+#
+#   2. 环境变量
+#      AGENTMEMORY_SECRET=... LLM_API_KEY=... WEB_INGEST_WEB_TOKEN=...
+#
+#   3. 本文件内联（就是下面这样）
+#      [llm]
+#      api_key = "sk-..."
+#
+#   ⚠ 内联的秘密会明文留在这个文件里。本地自己用最方便，但不要把填好真实值
+#     的 config.toml 提交进版本库 —— config.toml 不在 .gitignore 里，
+#     只有 config.local.* 被忽略。本文件（.example）不含真实值，可以提交。
+#
+# 校验规则：
+#   * 未知段落、未知键 = 启动报错。写成 dedup_treshold 会直接启动失败，
+#     而不是静默使用默认值 0.7。
+#   * 秘密值写成空字符串 = 启动报错。
+#   * 秘密一个都没给 = 启动报错。
+
+[agentmemory]
+# agentmemory 守护进程的地址。完整 MCP 端点是 <url>/agentmemory/mcp。
+# 默认 http://127.0.0.1:3111
+url = "http://127.0.0.1:3111"
+
+# 写进每一条记忆的 project 值。
+# 默认 web-knowledge
+project = "web-knowledge"
+
+# agentmemory 的 Bearer token。也可以用环境变量 AGENTMEMORY_SECRET，
+# 或用 secret_file 指向一个只含该 token 的文件。
+secret = "CHANGE_ME"
+
+# 存放 token 的文件路径。填了就优先用文件，忽略上面的 secret。
+# secret_file = "./secrets/agentmemory-secret"
+
+[llm]
+# OpenAI 兼容端点的 base。完整地址是 <base_url>/chat/completions。
+# 无默认值，必填。
+base_url = "https://api.example.com/v1"
+
+# 蒸馏用的模型 id。无默认值，必填。
+model = "gpt-4o-mini"
+
+# 单次蒸馏请求的超时（秒）。默认 120
+# timeout = 120
+
+# 推理模型的思考内容是否与服务端分离。
+#
+# 为 true 时（默认）请求带上 reasoning_split=true，服务端把模型的思考内容
+# 拆到 reasoning_content 字段，content 里只留 JSON 正文。
+# 为 false 时思考内容会以 <think> 标签留在 content 里 —— 服务端也会剥离它，
+# 但直接分离更干净。
+#
+# 不认识这个参数的服务会忽略它，两种情况下都能正常工作。
+# reasoning_split = true
+
+# LLM 的 key。也可以用环境变量 LLM_API_KEY，或用 api_key_file 指向文件。
+api_key = "CHANGE_ME"
+
+# api_key_file = "./secrets/llm-api-key"
+
+[ingest]
+# 启动时导入的订阅源。
+#
+# 注意：这是「导入源」，不是订阅列表本身。真正的列表在本地 SQLite 库里，
+# 由网页增删：
+#   - 在这里但不在库里的，启动时会被添加；
+#   - 已经在库里的，不会被覆盖，所以网页上的修改能活过重启；
+#   - 从这里删掉的，不会退订 —— 退订是网页上的显式操作。
+feeds = [
+  "https://example.com/feed.xml",
+]
+
+# 每个订阅的轮询间隔（秒）。订阅上的单独设置优先于此值。默认 1800
+# feed_poll_interval = 1800
+
+# 文章内要点相似度阈值，必须与 agentmemory 的一致。取值 [0, 1]，默认 0.7
+# dedup_threshold = 0.7
+
+# 去重后至少要剩多少个要点，不够则整篇跳过。默认 2
+# min_points = 2
+
+# 每篇文章最多取多少个要点。默认 5，不能小于 min_points。
+# 提示词要求模型产出 2-5 条，每条 800-1500 字符，所以这个值一般不用改。
+# max_points = 5
+
+# 正文抽取后的最少字符数，太短视为低价值跳过。默认 500
+# min_text_chars = 500
+
+# 文章正文的最大字节数。默认 5242880（5 MiB）
+# max_html_bytes = 5242880
+
+# 抓取文章的超时（秒）。默认 30
+# fetch_timeout = 30
+
+# 写入失败的重试次数，超过则该篇标记为失败。默认 3
+# max_write_attempts = 3
+
+# 订阅连续轮询失败多少次后被禁用。默认 10
+# max_feed_failures = 10
+
+# 每个轮询周期最多处理多少篇文章。默认 20
+# max_articles_per_cycle = 20
+
+[state]
+# 本地状态目录（SQLite 数据库所在处），不存在会自动创建。
+#
+# 本地开发建议保持注释，用默认值 ~/.agentmemory-web-ingest（数据库在其中
+# 的 state.db）。容器里则要指向挂载的卷，例如 /var/lib/agentmemory-web-ingest。
+# dir = "/var/lib/agentmemory-web-ingest"
+
+# SQLite 文件名。相对路径表示放在状态目录里；绝对路径则原样使用，
+# 此时状态目录被忽略。不设置时默认为状态目录下的 state.db。
+# db = "state.db"
+
+[web]
+# 网页监听地址。本地默认 127.0.0.1（只有本机能访问）。
+# 容器镜像里是 0.0.0.0，因为容器内的 127.0.0.1 指向容器自己。
+# host = "127.0.0.1"
+
+# 网页端口。默认 8787
+# port = 8787
+
+# 网页令牌。也可以用环境变量 WEB_INGEST_WEB_TOKEN，或用 token_file 指向文件。
+#
+# 令牌是网页唯一的访问控制：没有令牌就没有会话，任何接口都拒绝。
+# 镜像里没有令牌生成器（generate_token() 没有被调用），所以这个值必须提供，
+# 否则网页登不进去 —— 调度器不受影响，仍会正常抓取。
+#
+# 生成方式：openssl rand -hex 32
+token = "CHANGE_ME"
+
+# token_file = "./secrets/web-token"
+
+[logging]
+# 日志级别。默认 INFO
+level = "INFO"

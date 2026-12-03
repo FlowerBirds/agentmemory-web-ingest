@@ -79,17 +79,39 @@ class Scheduler:
             for entry in entries:
                 if ingested >= self.settings.max_articles_per_cycle:
                     break
+                # A feed lists its recent articles on every poll, so most of
+                # what it returns has been seen. The check is on the URL:
+                # the article was either ingested or judged not worth
+                # keeping, and both are final. Re-reading it would cost an
+                # LLM call per article per cycle.
+                #
+                # A skipped article does not use up the cycle's quota — the
+                # limit is on the work done, not on the entries looked at, so
+                # a feed full of old articles cannot starve the new ones.
+                if self._already_handled(entry.link):
+                    continue
                 self._ingest_entry(feed, entry)
                 ingested += 1
 
         return ingested
 
+    def _already_handled(self, url: str) -> bool:
+        """Whether the store already holds a record for this URL."""
+        try:
+            known = self.store.get_article(url)
+        except Exception as exc:  # noqa: BLE001 — a store failure must not stop the cycle
+            logger.warning("could not read the store for %s: %s", url, exc)
+            return False
+        return known is not None
+
     def _read_feed(self, feed: dict[str, Any]) -> list[Any]:
         """Fetch and parse one feed. Raises on failure."""
         from agentmemory_web_ingest.feedreader import parse_feed
-        from agentmemory_web_ingest.fetcher import fetch_html
+        from agentmemory_web_ingest.fetcher import fetch_feed
 
-        payload = fetch_html(
+        # A feed is XML. Fetching it with the article fetcher, which accepts
+        # only `text/html`, fails on every real feed.
+        payload = fetch_feed(
             feed["url"],
             max_bytes=self.settings.max_html_bytes,
             timeout=self.settings.fetch_timeout,
@@ -102,6 +124,21 @@ class Scheduler:
             report = self.pipeline.ingest(entry.link)
         except Exception as exc:  # noqa: BLE001 — one bad article must not stop the feed
             logger.warning("article %s failed: %s", entry.link, exc)
+            return
+
+        if report.status == "skipped":
+            # The article was read and judged not worth keeping. It is
+            # recorded so the next cycle does not read and distil it again.
+            logger.info("article %s skipped: %s", entry.link, report.error)
+            self.store.record_article(
+                canonical_url=entry.link,
+                feed_url=feed["url"],
+                title=report.title,
+                slug=report.slug,
+                content_hash=report.content_hash,
+                status=report.status,
+                memory_ids=report.memory_ids,
+            )
             return
 
         if report.status != "ok":

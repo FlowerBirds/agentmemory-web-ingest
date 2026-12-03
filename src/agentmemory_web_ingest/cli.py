@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import os
 import sys
 from typing import Any
 
@@ -38,8 +37,9 @@ def _pipeline(settings: Settings):
     return PipelineImpl(settings)
 
 
-def _origin(env_name: str) -> str:
-    return "environment" if env_name in os.environ else "default"
+def _origin(settings: Settings, env_name: str) -> str:
+    """Where the value came from: environment, file: <path>, or default."""
+    return settings.origins.get(env_name, "default")
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
@@ -142,48 +142,57 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
 def _describe(settings: Settings) -> list[tuple[str, str, str]]:
     """The settings, their values and where each came from."""
+
+    def origin(name: str) -> str:
+        return _origin(settings, name)
+
     return [
-        ("AGENTMEMORY_URL", settings.agentmemory_url, _origin("AGENTMEMORY_URL")),
-        ("AGENTMEMORY_SECRET", REDACTED, _origin("AGENTMEMORY_SECRET")),
+        ("AGENTMEMORY_URL", settings.agentmemory_url, origin("AGENTMEMORY_URL")),
+        ("AGENTMEMORY_SECRET", REDACTED, origin("AGENTMEMORY_SECRET")),
         (
             "AGENTMEMORY_PROJECT",
             settings.agentmemory_project,
-            _origin("AGENTMEMORY_PROJECT"),
+            origin("AGENTMEMORY_PROJECT"),
         ),
-        ("LLM_BASE_URL", settings.llm_base_url, _origin("LLM_BASE_URL")),
-        ("LLM_API_KEY", REDACTED, _origin("LLM_API_KEY")),
-        ("LLM_MODEL", settings.llm_model, _origin("LLM_MODEL")),
-        ("LLM_TIMEOUT", str(settings.llm_timeout), _origin("LLM_TIMEOUT")),
+        ("LLM_BASE_URL", settings.llm_base_url, origin("LLM_BASE_URL")),
+        ("LLM_API_KEY", REDACTED, origin("LLM_API_KEY")),
+        ("LLM_MODEL", settings.llm_model, origin("LLM_MODEL")),
+        ("LLM_TIMEOUT", str(settings.llm_timeout), origin("LLM_TIMEOUT")),
+        (
+            "LLM_REASONING_SPLIT",
+            "true" if settings.llm_reasoning_split else "false",
+            origin("LLM_REASONING_SPLIT"),
+        ),
         (
             "WEB_INGEST_FEEDS",
             ", ".join(settings.feeds) or "-",
-            _origin("WEB_INGEST_FEEDS"),
+            origin("WEB_INGEST_FEEDS"),
         ),
         (
             "WEB_INGEST_DEDUP_THRESHOLD",
             str(settings.dedup_threshold),
-            _origin("WEB_INGEST_DEDUP_THRESHOLD"),
+            origin("WEB_INGEST_DEDUP_THRESHOLD"),
         ),
         (
             "WEB_INGEST_MIN_POINTS",
             str(settings.min_points),
-            _origin("WEB_INGEST_MIN_POINTS"),
+            origin("WEB_INGEST_MIN_POINTS"),
         ),
         (
             "WEB_INGEST_MAX_POINTS",
             str(settings.max_points),
-            _origin("WEB_INGEST_MAX_POINTS"),
+            origin("WEB_INGEST_MAX_POINTS"),
         ),
-        ("WEB_INGEST_STATE_DIR", settings.state_dir, _origin("WEB_INGEST_STATE_DIR")),
-        ("WEB_INGEST_STATE_DB", settings.state_db, _origin("WEB_INGEST_STATE_DB")),
-        ("WEB_INGEST_WEB_HOST", settings.web_host, _origin("WEB_INGEST_WEB_HOST")),
-        ("WEB_INGEST_WEB_PORT", str(settings.web_port), _origin("WEB_INGEST_WEB_PORT")),
+        ("WEB_INGEST_STATE_DIR", settings.state_dir, origin("WEB_INGEST_STATE_DIR")),
+        ("WEB_INGEST_STATE_DB", settings.state_db, origin("WEB_INGEST_STATE_DB")),
+        ("WEB_INGEST_WEB_HOST", settings.web_host, origin("WEB_INGEST_WEB_HOST")),
+        ("WEB_INGEST_WEB_PORT", str(settings.web_port), origin("WEB_INGEST_WEB_PORT")),
         (
             "WEB_INGEST_WEB_TOKEN",
             REDACTED if settings.web_token else "-",
-            _origin("WEB_INGEST_WEB_TOKEN"),
+            origin("WEB_INGEST_WEB_TOKEN"),
         ),
-        ("LOG_LEVEL", settings.log_level, _origin("LOG_LEVEL")),
+        ("LOG_LEVEL", settings.log_level, origin("LOG_LEVEL")),
     ]
 
 

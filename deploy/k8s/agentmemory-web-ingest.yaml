@@ -1,0 +1,213 @@
+# agentmemory-web-ingest — Kubernetes manifests
+#
+# Apply with:  kubectl apply -f deploy/k8s/agentmemory-web-ingest.yaml
+#
+# Before the first apply, replace every CHANGE_ME in the Secret below.
+# The image is pulled from GHCR; the release workflow pushes it on a version
+# tag, and :latest tracks the newest release.
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: agentmemory
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: agentmemory-web-ingest-config
+  namespace: agentmemory
+data:
+  # The deployment's shape: endpoints, model, feed list, intervals.
+  #
+  # The service accepts secrets inline as [agentmemory].secret, [llm].api_key
+  # and [web].token, but a ConfigMap is not a secret store — anything here is
+  # readable by anyone who can read the namespace's ConfigMaps, and it lands in
+  # `kubectl describe` output. So the container form uses the *_file keys below,
+  # which point at the mounted Secret. The *_file form also wins over the other
+  # two when more than one is present.
+  config.toml: |
+    [agentmemory]
+    url = "http://agentmemory.agentmemory.svc.cluster.local:3111"
+    project = "web-knowledge"
+    secret_file = "/run/secrets/agentmemory-secret"
+
+    [llm]
+    base_url = "https://api.example.com/v1"
+    model = "gpt-4o-mini"
+    timeout = 120
+    api_key_file = "/run/secrets/llm-api-key"
+
+    [ingest]
+    # Feeds are an import source, not the subscription list. The SQLite store
+    # is authoritative: a feed removed through the web page stays removed,
+    # and one added through the page survives a restart.
+    feeds = ["https://example.com/feed.xml"]
+    feed_poll_interval = 1800
+    dedup_threshold = 0.7
+
+    [state]
+    dir = "/var/lib/agentmemory-web-ingest"
+
+    [web]
+    token_file = "/run/secrets/web-token"
+
+    [logging]
+    level = "INFO"
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: agentmemory-web-ingest-secrets
+  namespace: agentmemory
+type: Opaque
+stringData:
+  # The bearer token for the agentmemory MCP endpoint.
+  agentmemory-secret: "CHANGE_ME"
+
+  # The key for the distillation LLM.
+  llm-api-key: "CHANGE_ME"
+
+  # The token that guards the web page. The image has no token generator, so
+  # without this the login form rejects every token and the page is unusable.
+  # Generate one with: openssl rand -hex 32
+  web-token: "CHANGE_ME"
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: agentmemory-web-ingest-state
+  namespace: agentmemory
+spec:
+  accessModes:
+    # ReadWriteOnce: the store is a single SQLite file. One writer at a time.
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agentmemory-web-ingest
+  namespace: agentmemory
+  labels:
+    app.kubernetes.io/name: agentmemory-web-ingest
+spec:
+  replicas: 1
+  strategy:
+    # The store is a single SQLite file on a ReadWriteOnce volume. Two
+    # replicas would fight over it, and a rolling update would deadlock on
+    # the volume, so the old pod is stopped before the new one starts.
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: agentmemory-web-ingest
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: agentmemory-web-ingest
+    spec:
+      securityContext:
+        # The image runs as uid/gid 1000 (the `app` user).
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      containers:
+        - name: web-ingest
+          image: ghcr.io/flowerbirds/agentmemory-web-ingest:latest
+          imagePullPolicy: Always
+          args: ["run", "--with-web"]
+          ports:
+            - name: web
+              containerPort: 8787
+          env:
+            - name: WEB_INGEST_CONFIG
+              value: /etc/agentmemory-web-ingest/config.toml
+            - name: WEB_INGEST_STATE_DIR
+              value: /var/lib/agentmemory-web-ingest
+            - name: WEB_INGEST_WEB_HOST
+              value: 0.0.0.0
+            - name: WEB_INGEST_WEB_PORT
+              value: "8787"
+            # The root filesystem is read-only, so anything that wants to
+            # write under $HOME — a library cache, for instance — has to land
+            # on the writable /tmp emptyDir below.
+            - name: HOME
+              value: /tmp
+          volumeMounts:
+            - name: config
+              mountPath: /etc/agentmemory-web-ingest
+              readOnly: true
+            - name: secrets
+              mountPath: /run/secrets
+              readOnly: true
+            - name: state
+              mountPath: /var/lib/agentmemory-web-ingest
+            - name: tmp
+              mountPath: /tmp
+          # Liveness asks only whether the process is alive. It must not depend
+          # on agentmemory: a liveness failure restarts the pod, and
+          # restarting does nothing to an agentmemory that is down.
+          livenessProbe:
+            tcpSocket:
+              port: web
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+          # Readiness asks whether the service can do its job, which means
+          # reaching agentmemory with working credentials. When agentmemory is
+          # down the pod leaves the Service's endpoints without being
+          # restarted.
+          readinessProbe:
+            exec:
+              command: ["agentmemory-web-ingest", "healthcheck"]
+            initialDelaySeconds: 10
+            periodSeconds: 60
+            timeoutSeconds: 15
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        - name: config
+          configMap:
+            name: agentmemory-web-ingest-config
+        - name: secrets
+          secret:
+            secretName: agentmemory-web-ingest-secrets
+            # Group-readable only. fsGroup: 1000 above gives the container
+            # access without making the secrets world-readable.
+            defaultMode: 0440
+        - name: state
+          persistentVolumeClaim:
+            claimName: agentmemory-web-ingest-state
+        # readOnlyRootFilesystem is on, so the writable scratch space the
+        # runtime needs is provided explicitly.
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: agentmemory-web-ingest
+  namespace: agentmemory
+  labels:
+    app.kubernetes.io/name: agentmemory-web-ingest
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: agentmemory-web-ingest
+  ports:
+    - name: web
+      port: 8787
+      targetPort: web

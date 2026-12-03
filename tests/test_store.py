@@ -1,3 +1,5 @@
+import threading
+
 import pytest
 
 from agentmemory_web_ingest.store import Store
@@ -7,6 +9,52 @@ from agentmemory_web_ingest.store import Store
 def store(tmp_path):
     with Store(tmp_path / "state.db") as opened:
         yield opened
+
+
+def test_the_store_can_be_used_from_another_thread(store):
+    """The web page serves each request on its own thread.
+
+    `ThreadingHTTPServer` runs a handler per request, so the store's
+    connection — opened on the main thread — is touched from a worker thread.
+    SQLite refuses that by default, and the page's subscription list is
+    exactly the endpoint that breaks.
+    """
+    store.add_feed("https://example.com/feed.xml", source="web")
+
+    errors = []
+
+    def read_from_a_thread():
+        try:
+            feeds = store.list_feeds()
+            assert len(feeds) == 1
+        except Exception as exc:  # noqa: BLE001 — the failure is what is asserted
+            errors.append(exc)
+
+    thread = threading.Thread(target=read_from_a_thread)
+    thread.start()
+    thread.join()
+
+    assert errors == []
+
+
+def test_concurrent_writes_from_several_threads_all_land(store):
+    """Two requests adding a feed at once must not lose either."""
+    errors = []
+
+    def add(index):
+        try:
+            store.add_feed(f"https://example.com/feed{index}.xml", source="web")
+        except Exception as exc:  # noqa: BLE001 — the failure is what is asserted
+            errors.append(exc)
+
+    threads = [threading.Thread(target=add, args=(i,)) for i in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert errors == []
+    assert len(store.list_feeds()) == 8
 
 
 def test_feed_can_be_added_and_listed(store):

@@ -308,9 +308,11 @@ class WebApp:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "url is required"})
                     return
 
+                logger.info("an ingest was requested: url=%s", url)
                 try:
                     report = app.pipeline.ingest(url)
                 except Exception as exc:  # noqa: BLE001 — the report is the contract
+                    logger.error("the ingest raised: url=%s error=%s", url, exc)
                     self._send_json(
                         HTTPStatus.OK,
                         {

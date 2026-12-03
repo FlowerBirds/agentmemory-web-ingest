@@ -1,4 +1,5 @@
 import json
+import logging
 
 import httpx
 import pytest
@@ -217,6 +218,70 @@ def test_a_connection_error_is_transient():
             concepts=[],
             timeout=30,
         )
+
+
+@respx.mock
+def test_the_http_error_is_logged_with_the_status_and_the_body(caplog):
+    """The write failure has to be visible in the log, not only in the reply."""
+    respx.post(ENDPOINT).mock(return_value=httpx.Response(502, text="Bad Gateway"))
+
+    with caplog.at_level(logging.ERROR):
+        with pytest.raises(TransientWriteError):
+            write_memory(
+                base_url="http://127.0.0.1:3111",
+                secret="s",
+                project="web-knowledge",
+                content="text",
+                memory_type="fact",
+                concepts=[],
+                timeout=30,
+            )
+
+    messages = " ".join(record.getMessage() for record in caplog.records)
+    assert "502" in messages
+    assert "Bad Gateway" in messages
+    assert ENDPOINT in messages
+
+
+@respx.mock
+def test_the_secret_is_never_logged(caplog):
+    """The log is operator-visible, so it must not carry the credential."""
+    respx.post(ENDPOINT).mock(return_value=httpx.Response(502, text="Bad Gateway"))
+
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(TransientWriteError):
+            write_memory(
+                base_url="http://127.0.0.1:3111",
+                secret="the-secret-value",
+                project="web-knowledge",
+                content="text",
+                memory_type="fact",
+                concepts=[],
+                timeout=30,
+            )
+
+    messages = " ".join(record.getMessage() for record in caplog.records)
+    assert "the-secret-value" not in messages
+
+
+@respx.mock
+def test_a_connection_failure_is_logged(caplog):
+    respx.post(ENDPOINT).mock(side_effect=httpx.ConnectError("refused"))
+
+    with caplog.at_level(logging.ERROR):
+        with pytest.raises(TransientWriteError):
+            write_memory(
+                base_url="http://127.0.0.1:3111",
+                secret="s",
+                project="web-knowledge",
+                content="text",
+                memory_type="fact",
+                concepts=[],
+                timeout=30,
+            )
+
+    messages = " ".join(record.getMessage() for record in caplog.records)
+    assert "refused" in messages.lower() or "unreachable" in messages.lower()
 
 
 @respx.mock

@@ -34,8 +34,8 @@ def test_defaults_apply_when_nothing_is_set(monkeypatch):
     assert settings.agentmemory_url == "http://127.0.0.1:3111"
     assert settings.agentmemory_project == "web-knowledge"
     assert settings.dedup_threshold == 0.7
-    assert settings.min_points == 1
-    assert settings.max_points == 8
+    assert settings.min_points == 2
+    assert settings.max_points == 5
     assert settings.feed_poll_interval == 1800
     assert settings.state_dir.endswith(".agentmemory-web-ingest")
     assert settings.web_host == "127.0.0.1"
@@ -104,20 +104,75 @@ def test_unknown_key_is_rejected(tmp_path, monkeypatch):
         load_settings()
 
 
-def test_plaintext_secret_in_file_is_rejected(tmp_path, monkeypatch):
+def test_plaintext_secret_in_file_is_accepted(tmp_path, monkeypatch):
+    """The file may carry the secret inline, for a local deployment."""
     path = write_config(tmp_path, '\n[llm]\napi_key = "sk-plaintext"\n')
     monkeypatch.setenv("WEB_INGEST_CONFIG", path)
+    monkeypatch.setenv("AGENTMEMORY_SECRET", "s")
+    monkeypatch.setenv("LLM_BASE_URL", "https://api.example.com/v1")
+    monkeypatch.setenv("LLM_MODEL", "m")
 
-    with pytest.raises(ConfigError, match="api_key"):
-        load_settings()
+    settings = load_settings()
+
+    assert settings.llm_api_key == "sk-plaintext"
 
 
-def test_web_token_in_file_is_rejected(tmp_path, monkeypatch):
+def test_web_token_in_file_is_accepted(tmp_path, monkeypatch):
     path = write_config(tmp_path, '\n[web]\ntoken = "plain"\n')
     monkeypatch.setenv("WEB_INGEST_CONFIG", path)
+    monkeypatch.setenv("AGENTMEMORY_SECRET", "s")
+    monkeypatch.setenv("LLM_BASE_URL", "https://api.example.com/v1")
+    monkeypatch.setenv("LLM_API_KEY", "k")
+    monkeypatch.setenv("LLM_MODEL", "m")
 
-    with pytest.raises(ConfigError, match="token"):
-        load_settings()
+    settings = load_settings()
+
+    assert settings.web_token == "plain"
+
+
+def test_agentmemory_secret_in_file_is_accepted(tmp_path, monkeypatch):
+    path = write_config(tmp_path, '\n[agentmemory]\nsecret = "from-file"\n')
+    monkeypatch.setenv("WEB_INGEST_CONFIG", path)
+    monkeypatch.setenv("LLM_BASE_URL", "https://api.example.com/v1")
+    monkeypatch.setenv("LLM_API_KEY", "k")
+    monkeypatch.setenv("LLM_MODEL", "m")
+
+    settings = load_settings()
+
+    assert settings.agentmemory_secret == "from-file"
+
+
+def test_environment_overrides_the_inline_secret_in_file(tmp_path, monkeypatch):
+    """The environment still wins over a value in the file."""
+    path = write_config(tmp_path, '\n[llm]\napi_key = "from-file"\n')
+    monkeypatch.setenv("WEB_INGEST_CONFIG", path)
+    monkeypatch.setenv("AGENTMEMORY_SECRET", "s")
+    monkeypatch.setenv("LLM_BASE_URL", "https://api.example.com/v1")
+    monkeypatch.setenv("LLM_API_KEY", "from-env")
+    monkeypatch.setenv("LLM_MODEL", "m")
+
+    settings = load_settings()
+
+    assert settings.llm_api_key == "from-env"
+
+
+def test_the_secret_file_still_wins_over_everything(tmp_path, monkeypatch):
+    """The file form keeps its precedence: file > environment > inline."""
+    secret_file = tmp_path / "secret"
+    secret_file.write_text("from-secret-file", encoding="utf-8")
+    path = write_config(
+        tmp_path,
+        f'\n[agentmemory]\nsecret = "from-config"\nsecret_file = "{secret_file.as_posix()}"\n',
+    )
+    monkeypatch.setenv("WEB_INGEST_CONFIG", path)
+    monkeypatch.setenv("AGENTMEMORY_SECRET", "from-env")
+    monkeypatch.setenv("LLM_BASE_URL", "https://api.example.com/v1")
+    monkeypatch.setenv("LLM_API_KEY", "k")
+    monkeypatch.setenv("LLM_MODEL", "m")
+
+    settings = load_settings()
+
+    assert settings.agentmemory_secret == "from-secret-file"
 
 
 def test_secret_file_supplies_the_secret(tmp_path, monkeypatch):
@@ -165,6 +220,53 @@ def test_missing_agentmemory_secret_is_an_error(monkeypatch):
     monkeypatch.setenv("LLM_MODEL", "m")
 
     with pytest.raises(ConfigError, match="AGENTMEMORY_SECRET"):
+        load_settings()
+
+
+def test_reasoning_split_is_on_by_default(monkeypatch):
+    monkeypatch.setenv("AGENTMEMORY_SECRET", "s")
+    monkeypatch.setenv("LLM_BASE_URL", "https://api.example.com/v1")
+    monkeypatch.setenv("LLM_API_KEY", "k")
+    monkeypatch.setenv("LLM_MODEL", "m")
+
+    settings = load_settings()
+
+    assert settings.llm_reasoning_split is True
+
+
+def test_reasoning_split_can_be_turned_off_by_environment(monkeypatch):
+    monkeypatch.setenv("AGENTMEMORY_SECRET", "s")
+    monkeypatch.setenv("LLM_BASE_URL", "https://api.example.com/v1")
+    monkeypatch.setenv("LLM_API_KEY", "k")
+    monkeypatch.setenv("LLM_MODEL", "m")
+    monkeypatch.setenv("LLM_REASONING_SPLIT", "false")
+
+    settings = load_settings()
+
+    assert settings.llm_reasoning_split is False
+
+
+def test_reasoning_split_can_be_set_in_the_file(tmp_path, monkeypatch):
+    path = write_config(tmp_path, "\n[llm]\nreasoning_split = false\n")
+    monkeypatch.setenv("WEB_INGEST_CONFIG", path)
+    monkeypatch.setenv("AGENTMEMORY_SECRET", "s")
+    monkeypatch.setenv("LLM_BASE_URL", "https://api.example.com/v1")
+    monkeypatch.setenv("LLM_API_KEY", "k")
+    monkeypatch.setenv("LLM_MODEL", "m")
+
+    settings = load_settings()
+
+    assert settings.llm_reasoning_split is False
+
+
+def test_a_non_boolean_reasoning_split_is_rejected(monkeypatch):
+    monkeypatch.setenv("AGENTMEMORY_SECRET", "s")
+    monkeypatch.setenv("LLM_BASE_URL", "https://api.example.com/v1")
+    monkeypatch.setenv("LLM_API_KEY", "k")
+    monkeypatch.setenv("LLM_MODEL", "m")
+    monkeypatch.setenv("LLM_REASONING_SPLIT", "maybe")
+
+    with pytest.raises(ConfigError, match="REASONING_SPLIT"):
         load_settings()
 
 

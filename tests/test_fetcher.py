@@ -5,6 +5,7 @@ import respx
 from agentmemory_web_ingest.fetcher import (
     PermanentFetchError,
     TransientFetchError,
+    fetch_feed,
     fetch_html,
 )
 from agentmemory_web_ingest.urlguard import BlockedUrl
@@ -27,8 +28,7 @@ def test_fetches_html():
 
 @respx.mock
 def test_non_html_content_type_is_rejected():
-    respx.get("https://example.com/f.pdf").mock(
-        return_value=httpx.Response(
+    respx.get("https://example.com/f.pdf").mock(        return_value=httpx.Response(
             200, headers={"content-type": "application/pdf"}, content=b"%PDF"
         )
     )
@@ -142,3 +142,105 @@ def test_a_redirect_without_a_location_is_refused():
 
     with pytest.raises(PermanentFetchError, match="location"):
         fetch_html("https://example.com/redirect", max_bytes=5_000_000, timeout=30)
+
+
+@respx.mock
+def test_a_feed_is_fetched_as_xml():
+    """A feed is XML, not HTML, and the fetcher has to accept it.
+
+    Every real feed serves `application/xml`, `application/rss+xml` or
+    `application/atom+xml`. A fetcher that only accepts `text/html` cannot
+    fetch a feed at all, which is the whole subscription feature.
+    """
+    respx.get("https://example.com/feed.xml").mock(
+        return_value=httpx.Response(
+            200,
+            headers={"content-type": "application/xml"},
+            text="<rss><channel><item><title>T</title></item></channel></rss>",
+        )
+    )
+
+    payload = fetch_feed("https://example.com/feed.xml", max_bytes=5_000_000, timeout=30)
+
+    assert "<rss>" in payload
+
+
+@respx.mock
+def test_an_atom_feed_is_fetched():
+    respx.get("https://example.com/atom.xml").mock(
+        return_value=httpx.Response(
+            200,
+            headers={"content-type": "application/atom+xml"},
+            text="<feed><entry><title>T</title></entry></feed>",
+        )
+    )
+
+    payload = fetch_feed("https://example.com/atom.xml", max_bytes=5_000_000, timeout=30)
+
+    assert "<feed>" in payload
+
+
+@respx.mock
+def test_a_feed_served_as_text_xml_is_fetched():
+    respx.get("https://example.com/feed.xml").mock(
+        return_value=httpx.Response(
+            200,
+            headers={"content-type": "text/xml; charset=utf-8"},
+            text="<rss></rss>",
+        )
+    )
+
+    payload = fetch_feed("https://example.com/feed.xml", max_bytes=5_000_000, timeout=30)
+
+    assert "<rss>" in payload
+
+
+@respx.mock
+def test_a_feed_served_as_octet_stream_is_fetched():
+    """Some servers send a generic type for a feed. The content is XML."""
+    respx.get("https://example.com/feed.xml").mock(
+        return_value=httpx.Response(
+            200,
+            headers={"content-type": "application/octet-stream"},
+            text="<rss></rss>",
+        )
+    )
+
+    payload = fetch_feed("https://example.com/feed.xml", max_bytes=5_000_000, timeout=30)
+
+    assert "<rss>" in payload
+
+
+@respx.mock
+def test_fetching_a_feed_still_enforces_the_size_cap():
+    respx.get("https://example.com/feed.xml").mock(
+        return_value=httpx.Response(
+            200,
+            headers={"content-type": "application/xml"},
+            text="<rss>" + "x" * 100 + "</rss>",
+        )
+    )
+
+    with pytest.raises(PermanentFetchError, match="too large"):
+        fetch_feed("https://example.com/feed.xml", max_bytes=50, timeout=30)
+
+
+@respx.mock
+def test_fetching_a_feed_still_refuses_a_blocked_address():
+    with pytest.raises(BlockedUrl):
+        fetch_feed("http://127.0.0.1/feed.xml", max_bytes=5_000_000, timeout=30)
+
+
+@respx.mock
+def test_an_article_fetch_still_rejects_xml():
+    """The article path stays HTML-only. A feed URL is not an article."""
+    respx.get("https://example.com/feed.xml").mock(
+        return_value=httpx.Response(
+            200,
+            headers={"content-type": "application/xml"},
+            text="<rss></rss>",
+        )
+    )
+
+    with pytest.raises(PermanentFetchError, match="not HTML"):
+        fetch_html("https://example.com/feed.xml", max_bytes=5_000_000, timeout=30)

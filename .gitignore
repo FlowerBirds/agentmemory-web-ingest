@@ -27,6 +27,10 @@ htmlcov/
 .env.*
 !.env.example
 config.local.*
+# The local configuration file may carry secrets inline — see the "Secrets"
+# section of the README. The .example file is tracked; the real one is not.
+config.toml
+!config.toml.example
 
 # Editor / OS
 .idea/

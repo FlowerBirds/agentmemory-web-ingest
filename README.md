@@ -30,9 +30,9 @@ feedreader -> fetcher -> extractor -> distiller -> dedupgate -> writer -> agentm
 | Module | Responsibility |
 |---|---|
 | `feedreader` | Fetch and parse RSS/Atom into feed entries |
-| `fetcher` | HTTP GET a URL; enforces timeout, size cap, content type |
+| `fetcher` | HTTP GET a URL; `fetch_html` for articles (HTML), `fetch_feed` for subscriptions (XML); enforces timeout, size cap, content type |
 | `extractor` | HTML to clean main text, title and canonical URL (`trafilatura`) |
-| `distiller` | Main text to a summary plus N key points, via an OpenAI-compatible LLM |
+| `distiller` | Main text to a summary, N key points and the technology stack, via an OpenAI-compatible LLM |
 | `dedupgate` | Pure, dependency-free: drops key points too similar to a sibling |
 | `jaccard` | Faithful port of agentmemory's `jaccardSimilarity`, including the CJK-bigram path |
 | `writer` | Writes memories over MCP (`add_memory`) |
@@ -117,16 +117,16 @@ The page requires a token. There is no unauthenticated mode — the page writes
 memories and edits the subscription list, so access to it is access to the operator's
 knowledge base.
 
+Supply the token through `WEB_INGEST_WEB_TOKEN`, through `WEB_INGEST_WEB_TOKEN_FILE`,
+or inline as `[web].token` in the TOML configuration file. The service does not
+generate one: with no token, the page starts but every login is rejected, so the
+token has to come from somewhere.
+
 ```
+$ export WEB_INGEST_WEB_TOKEN=$(openssl rand -hex 32)
 $ agentmemory-web-ingest web
 ✓ listening on 127.0.0.1:8787
-✓ generated token at ~/.agentmemory-web-ingest/web-token (mode 0600)
 ```
-
-If a token is not supplied, one is generated and written to the state directory with
-mode `0600`; read it to log in. To supply your own, use `WEB_INGEST_WEB_TOKEN` or
-`WEB_INGEST_WEB_TOKEN_FILE`. As with the other secrets, the token may not appear in
-the TOML configuration file.
 
 The server binds to `127.0.0.1` by default; set `WEB_INGEST_WEB_HOST` to change it.
 The container image sets it to `0.0.0.0`, because inside a container a
@@ -205,6 +205,15 @@ table is in the
 [Configuration](docs/superpowers/specs/2026-12-02-web-knowledge-ingest-design.md#configuration)
 section of the design document.
 
+`config.toml.example` is a complete, commented starting point — copy it, fill in the
+values, and point `WEB_INGEST_CONFIG` at it:
+
+```bash
+cp config.toml.example config.toml
+export WEB_INGEST_CONFIG=./config.toml
+agentmemory-web-ingest run --with-web
+```
+
 ```toml
 # /etc/agentmemory-web-ingest/config.toml
 
@@ -231,22 +240,36 @@ Unknown sections and unknown keys are startup errors, so a typo like
 
 ### Secrets
 
-`AGENTMEMORY_SECRET` and `LLM_API_KEY` are secrets. Each may be supplied either in
-the environment or in a file named by the matching `*_FILE` variable, whose contents
-are the secret:
+`AGENTMEMORY_SECRET`, `LLM_API_KEY` and `WEB_INGEST_WEB_TOKEN` are secrets. Each may be
+supplied in three ways, and the first one that is present wins:
 
-```toml
-[llm]
-api_key_file = "/run/secrets/llm_key"
-```
+1. **In a file**, named by the matching `*_FILE` key, whose contents are the secret:
 
-The file form keeps the secret out of `docker inspect` and `kubectl describe pod`.
-When both forms are set, the file wins and the shadowed variable is logged.
+   ```toml
+   [llm]
+   api_key_file = "/run/secrets/llm_key"
+   ```
 
-**A secret value may not appear in the TOML file** — `[agentmemory].secret` and
-`[llm].api_key` are rejected as unknown keys. The configuration file is meant to be
-committed, mounted from a ConfigMap, or readable while debugging, so it must be safe
-to read. Only the environment and mounted secret files carry values that must not be.
+   The file form keeps the secret out of `docker inspect` and `kubectl describe pod`.
+   This is the form a container deployment should use.
+
+2. **In the environment**, as the variable itself.
+
+3. **Inline in the TOML file**, under `[agentmemory].secret`, `[llm].api_key` and
+   `[web].token`:
+
+   ```toml
+   [llm]
+   api_key = "sk-..."
+   ```
+
+   The inline form is the convenient one for a local deployment, where one file
+   holds the whole configuration. The value is stored in plain text, so a file
+   carrying real values should not be committed — `config.toml.example` ships
+   without values for that reason.
+
+`agentmemory-web-ingest config` prints each setting's value and where it came from
+(`environment`, `file: <path>`, or `default`), with the secrets redacted.
 
 The required settings are:
 
@@ -256,7 +279,57 @@ The required settings are:
 | `LLM_BASE_URL` | OpenAI-compatible endpoint base for the distillation LLM |
 | `LLM_API_KEY` | Key for the distillation LLM |
 | `LLM_MODEL` | Model id for the distillation LLM |
+| `LLM_REASONING_SPLIT` | Ask the gateway to move a reasoning model's thinking out of the content (default `true`) |
+| `WEB_INGEST_WEB_TOKEN` | Token that guards the web page (required for the page) |
 | `WEB_INGEST_FEEDS` | Comma-separated feed URLs, or a path to a JSON file of feed descriptors |
+
+### Reasoning models
+
+A model that thinks out loud puts its reasoning in the response before the
+answer. The service asks the gateway to split it out with `reasoning_split=true`,
+which keeps the answer as clean JSON. A gateway that does not know the flag
+ignores it, and the `<think>` block is stripped from the response in that case —
+so the service works either way. Set `LLM_REASONING_SPLIT=false` to leave the
+thinking where it is.
+
+### What a memory carries
+
+Each article produces one summary memory and one memory per key point. Every
+memory carries:
+
+| Field | Meaning |
+|---|---|
+| `content` | `[web <slug> summary]` or `[web <slug> pt<n>]`, the text, and the source URL |
+| `type` | The LLM's choice: `pattern`, `preference`, `architecture`, `bug`, `workflow`, `fact` |
+| `concepts` | The article's technology stack, its topics, `source:<url>` and `kind:<summary\|point>` |
+
+An article produces **2-5 key points**, each a self-contained technical
+write-up of 800-1500 characters, plus one summary. Fewer, richer points beat
+many thin ones: the corpus exists to serve a coding agent, and a point of 150
+characters that restates a conclusion is worth nothing to it.
+
+**Only articles about software development are kept.** The corpus is searched
+by coding agents, so a year-in-review post, a travel essay or a company
+announcement is noise in it. The judgement happens in the same call that
+distils the article, so an irrelevant article costs no extra LLM work — it is
+reported as `skipped`, not `failed`.
+
+Each point keeps the technical substance — the API names, the code, the
+reasoning behind a design, the pitfalls — because that is what a coding agent
+needs when it recalls the memory later.
+
+**The summary, the points and the topics are written in the article's own
+language.** A Chinese article is summarised in Chinese; an English article in
+English. Identifiers, code, API names and configuration keys are never
+translated — a Java method is `removeById`, a MySQL setting is
+`innodb_buffer_pool_size`.
+
+The **technology stack** in `concepts` is what makes the corpus searchable by
+what an engineer is working with: `java`, `python`, `go`, `mysql`, `redis`,
+`nginx`, `spring-boot`, `hibernate`, `linux`, `kubernetes` and so on, in
+canonical lowercase names. Searching for `spring-boot` finds every article
+about Spring Boot without reading any of them.
+
 
 ## State
 

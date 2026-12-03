@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -51,13 +52,26 @@ class Store:
     def __init__(self, path: str | Path):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._connection = sqlite3.connect(self.path)
+        # `check_same_thread=False` because the web page serves each request on
+        # its own thread: `ThreadingHTTPServer` runs a handler per request, so
+        # the connection opened here is used from worker threads. SQLite
+        # refuses that by default.
+        #
+        # The lock is what makes the sharing safe. One connection shared
+        # between threads serialises its own statements internally, but the
+        # reads here build a result and the writes here commit, and two
+        # threads interleaving those on one connection can interleave the
+        # statements inside a transaction. The lock keeps each operation
+        # whole.
+        self._connection = sqlite3.connect(self.path, check_same_thread=False)
         self._connection.row_factory = sqlite3.Row
+        self._lock = threading.Lock()
         self._connection.executescript(SCHEMA)
         self._connection.commit()
 
     def close(self) -> None:
-        self._connection.close()
+        with self._lock:
+            self._connection.close()
 
     def __enter__(self) -> Store:
         return self
@@ -74,15 +88,16 @@ class Store:
 
         A tombstoned row is revived, keeping its polling state.
         """
-        self._connection.execute(
-            """
-            INSERT INTO feeds (url, title, source, removed)
-            VALUES (?, ?, ?, 0)
-            ON CONFLICT(url) DO UPDATE SET removed = 0
-            """,
-            (url, title, source),
-        )
-        self._connection.commit()
+        with self._lock:
+            self._connection.execute(
+                """
+                INSERT INTO feeds (url, title, source, removed)
+                VALUES (?, ?, ?, 0)
+                ON CONFLICT(url) DO UPDATE SET removed = 0
+                """,
+                (url, title, source),
+            )
+            self._connection.commit()
 
     def import_feeds(self, urls: list[str]) -> None:
         """Import subscriptions from the configuration file.
@@ -90,18 +105,19 @@ class Store:
         A feed already in the table is left untouched, so an edit made through
         the page survives a restart. A tombstoned feed is not re-imported.
         """
-        for url in urls:
-            row = self._connection.execute(
-                "SELECT removed FROM feeds WHERE url = ?", (url,)
-            ).fetchone()
-            if row is None:
-                self._connection.execute(
-                    "INSERT INTO feeds (url, source, removed) VALUES (?, 'config', 0)",
-                    (url,),
-                )
-            elif row["removed"]:
-                continue
-        self._connection.commit()
+        with self._lock:
+            for url in urls:
+                row = self._connection.execute(
+                    "SELECT removed FROM feeds WHERE url = ?", (url,)
+                ).fetchone()
+                if row is None:
+                    self._connection.execute(
+                        "INSERT INTO feeds (url, source, removed) VALUES (?, 'config', 0)",
+                        (url,),
+                    )
+                elif row["removed"]:
+                    continue
+            self._connection.commit()
 
     def remove_feed(self, url: str) -> None:
         """Remove a subscription by tombstoning it.
@@ -109,15 +125,17 @@ class Store:
         The row stays so that the startup import does not re-add it. The
         articles it produced are untouched.
         """
-        self._connection.execute(
-            "UPDATE feeds SET removed = 1 WHERE url = ?", (url,)
-        )
-        self._connection.commit()
+        with self._lock:
+            self._connection.execute(
+                "UPDATE feeds SET removed = 1 WHERE url = ?", (url,)
+            )
+            self._connection.commit()
 
     def is_removed(self, url: str) -> bool:
-        row = self._connection.execute(
-            "SELECT removed FROM feeds WHERE url = ?", (url,)
-        ).fetchone()
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT removed FROM feeds WHERE url = ?", (url,)
+            ).fetchone()
         return bool(row and row["removed"])
 
     def update_feed(self, url: str, **fields: Any) -> None:
@@ -136,44 +154,49 @@ class Store:
         if not updates:
             return
         assignments = ", ".join(f"{key} = ?" for key in updates)
-        self._connection.execute(
-            f"UPDATE feeds SET {assignments} WHERE url = ?",
-            (*updates.values(), url),
-        )
-        self._connection.commit()
+        with self._lock:
+            self._connection.execute(
+                f"UPDATE feeds SET {assignments} WHERE url = ?",
+                (*updates.values(), url),
+            )
+            self._connection.commit()
 
     def list_feeds(self) -> list[dict[str, Any]]:
         """The active subscriptions: not removed and not disabled."""
-        rows = self._connection.execute(
-            "SELECT * FROM feeds WHERE removed = 0 AND disabled = 0 ORDER BY url"
-        ).fetchall()
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT * FROM feeds WHERE removed = 0 AND disabled = 0 ORDER BY url"
+            ).fetchall()
         return [dict(row) for row in rows]
 
     def list_all_feeds(self) -> list[dict[str, Any]]:
         """Every feed row that is not tombstoned, disabled ones included."""
-        rows = self._connection.execute(
-            "SELECT * FROM feeds WHERE removed = 0 ORDER BY url"
-        ).fetchall()
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT * FROM feeds WHERE removed = 0 ORDER BY url"
+            ).fetchall()
         return [dict(row) for row in rows]
 
     def record_feed_failure(self, url: str) -> None:
-        self._connection.execute(
-            "UPDATE feeds SET failures = failures + 1 WHERE url = ?", (url,)
-        )
-        self._connection.commit()
+        with self._lock:
+            self._connection.execute(
+                "UPDATE feeds SET failures = failures + 1 WHERE url = ?", (url,)
+            )
+            self._connection.commit()
 
     def record_feed_success(
         self, url: str, etag: str | None, last_modified: str | None
     ) -> None:
-        self._connection.execute(
-            """
-            UPDATE feeds
-               SET failures = 0, etag = ?, last_modified = ?, last_polled_at = ?
-             WHERE url = ?
-            """,
-            (etag, last_modified, _now(), url),
-        )
-        self._connection.commit()
+        with self._lock:
+            self._connection.execute(
+                """
+                UPDATE feeds
+                   SET failures = 0, etag = ?, last_modified = ?, last_polled_at = ?
+                 WHERE url = ?
+                """,
+                (etag, last_modified, _now(), url),
+            )
+            self._connection.commit()
 
     # -- articles ---------------------------------------------------------
 
@@ -188,40 +211,42 @@ class Store:
         memory_ids: list[str],
         error: str | None = None,
     ) -> None:
-        self._connection.execute(
-            """
-            INSERT INTO articles
-                (canonical_url, feed_url, title, slug, content_hash,
-                 ingested_at, status, memory_ids, error)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(canonical_url) DO UPDATE SET
-                feed_url = excluded.feed_url,
-                title = excluded.title,
-                slug = excluded.slug,
-                content_hash = excluded.content_hash,
-                ingested_at = excluded.ingested_at,
-                status = excluded.status,
-                memory_ids = excluded.memory_ids,
-                error = excluded.error
-            """,
-            (
-                canonical_url,
-                feed_url,
-                title,
-                slug,
-                content_hash,
-                _now(),
-                status,
-                json.dumps(memory_ids),
-                error,
-            ),
-        )
-        self._connection.commit()
+        with self._lock:
+            self._connection.execute(
+                """
+                INSERT INTO articles
+                    (canonical_url, feed_url, title, slug, content_hash,
+                     ingested_at, status, memory_ids, error)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(canonical_url) DO UPDATE SET
+                    feed_url = excluded.feed_url,
+                    title = excluded.title,
+                    slug = excluded.slug,
+                    content_hash = excluded.content_hash,
+                    ingested_at = excluded.ingested_at,
+                    status = excluded.status,
+                    memory_ids = excluded.memory_ids,
+                    error = excluded.error
+                """,
+                (
+                    canonical_url,
+                    feed_url,
+                    title,
+                    slug,
+                    content_hash,
+                    _now(),
+                    status,
+                    json.dumps(memory_ids),
+                    error,
+                ),
+            )
+            self._connection.commit()
 
     def get_article(self, canonical_url: str) -> dict[str, Any] | None:
-        row = self._connection.execute(
-            "SELECT * FROM articles WHERE canonical_url = ?", (canonical_url,)
-        ).fetchone()
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT * FROM articles WHERE canonical_url = ?", (canonical_url,)
+            ).fetchone()
         if row is None:
             return None
         record = dict(row)
@@ -229,18 +254,20 @@ class Store:
         return record
 
     def article_is_unchanged(self, canonical_url: str, content_hash: str) -> bool:
-        row = self._connection.execute(
-            "SELECT content_hash FROM articles WHERE canonical_url = ?",
-            (canonical_url,),
-        ).fetchone()
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT content_hash FROM articles WHERE canonical_url = ?",
+                (canonical_url,),
+            ).fetchone()
         if row is None:
             return False
         return row["content_hash"] == content_hash
 
     def article_counts(self) -> dict[str, int]:
-        rows = self._connection.execute(
-            "SELECT status, COUNT(*) AS total FROM articles GROUP BY status"
-        ).fetchall()
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT status, COUNT(*) AS total FROM articles GROUP BY status"
+            ).fetchall()
         counts = {"total": 0, "ok": 0, "failed": 0}
         for row in rows:
             counts["total"] += row["total"]

@@ -38,6 +38,44 @@ def test_config_shows_the_origin_of_each_value(configured_env, capsys):
     assert "default" in output
 
 
+def test_config_reports_the_file_as_the_origin(monkeypatch, tmp_path, capsys):
+    """A value that came from the TOML file is reported as such."""
+    config = tmp_path / "config.toml"
+    config.write_text(
+        '\n[ingest]\ndedup_threshold = 0.5\n', encoding="utf-8"
+    )
+    monkeypatch.setenv("WEB_INGEST_CONFIG", str(config))
+    monkeypatch.setenv("AGENTMEMORY_SECRET", "s")
+    monkeypatch.setenv("LLM_BASE_URL", "https://llm.example.com/v1")
+    monkeypatch.setenv("LLM_API_KEY", "k")
+    monkeypatch.setenv("LLM_MODEL", "m")
+    monkeypatch.setenv("WEB_INGEST_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("WEB_INGEST_WEB_TOKEN", "web-token")
+
+    main(["config"])
+
+    output = capsys.readouterr().out
+    assert "file:" in output
+
+
+def test_config_redacts_a_secret_that_came_from_the_file(monkeypatch, tmp_path, capsys):
+    """An inline secret is a secret: it is not printed."""
+    config = tmp_path / "config.toml"
+    config.write_text('\n[llm]\napi_key = "sk-plaintext"\n', encoding="utf-8")
+    monkeypatch.setenv("WEB_INGEST_CONFIG", str(config))
+    monkeypatch.setenv("AGENTMEMORY_SECRET", "s")
+    monkeypatch.setenv("LLM_BASE_URL", "https://llm.example.com/v1")
+    monkeypatch.setenv("LLM_MODEL", "m")
+    monkeypatch.setenv("WEB_INGEST_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("WEB_INGEST_WEB_TOKEN", "web-token")
+
+    main(["config"])
+
+    output = capsys.readouterr().out
+    assert "sk-plaintext" not in output
+    assert "<redacted>" in output
+
+
 def test_feeds_add_then_list(configured_env, capsys):
     main(["feeds", "add", "https://example.com/f.xml"])
     main(["feeds", "list"])

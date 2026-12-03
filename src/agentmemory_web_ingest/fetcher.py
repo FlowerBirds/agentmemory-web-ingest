@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ipaddress
 import socket
+from collections.abc import Callable
 from urllib.parse import urljoin, urlsplit
 
 import httpx
@@ -132,13 +133,39 @@ def _looks_like_html(content_type: str) -> bool:
     )
 
 
-def fetch_html(
+# The content types a feed is served with. `application/octet-stream` and an
+# absent type are accepted too: some servers send a generic type for a feed,
+# and the parser rejects a body that is not XML anyway.
+_FEED_CONTENT_TYPES = (
+    "application/xml",
+    "text/xml",
+    "application/rss+xml",
+    "application/atom+xml",
+    "application/rdf+xml",
+    "application/octet-stream",
+)
+
+
+def _looks_like_feed(content_type: str) -> bool:
+    if not content_type.strip():
+        return True
+    return content_type.split(";")[0].strip().lower() in _FEED_CONTENT_TYPES
+
+
+def _fetch(
     url: str,
     max_bytes: int,
     timeout: int,
+    accepts: Callable[[str], bool],
+    content_type_label: str,
     client: httpx.Client | None = None,
 ) -> str:
-    """Fetch a URL and return its HTML body.
+    """Fetch a URL, refusing a body whose content type is not accepted.
+
+    The guard, the timeout, the size cap and the redirect re-check are the
+    same for every kind of fetch; only the content-type check differs. An
+    article is HTML and a feed is XML, and a fetcher that accepts only one of
+    them makes the other unreachable.
 
     Raises BlockedUrl if the URL is refused by the guard, PermanentFetchError
     for a failure that will not resolve itself, and TransientFetchError for one
@@ -184,9 +211,9 @@ def fetch_html(
                 raise PermanentFetchError(f"{current!r}: HTTP {response.status_code}")
 
             content_type = response.headers.get("content-type", "")
-            if not _looks_like_html(content_type):
+            if not accepts(content_type):
                 raise PermanentFetchError(
-                    f"{current!r}: content-type {content_type!r} is not HTML"
+                    f"{current!r}: content-type {content_type!r} is not {content_type_label}"
                 )
 
             body = response.content
@@ -204,3 +231,51 @@ def fetch_html(
             client = None if owns_client else client
 
     raise PermanentFetchError(f"{url!r}: too many redirects")
+
+
+def fetch_html(
+    url: str,
+    max_bytes: int,
+    timeout: int,
+    client: httpx.Client | None = None,
+) -> str:
+    """Fetch an article and return its HTML body.
+
+    The content type must be HTML: an article that is served as a PDF or as
+    XML is not something the extractor can read, and accepting it would send
+    the text down the pipeline to fail there instead of here.
+    """
+    return _fetch(
+        url,
+        max_bytes,
+        timeout,
+        _looks_like_html,
+        "HTML",
+        client=client,
+    )
+
+
+def fetch_feed(
+    url: str,
+    max_bytes: int,
+    timeout: int,
+    client: httpx.Client | None = None,
+) -> str:
+    """Fetch a feed and return its XML body.
+
+    A feed is XML, never HTML. Every real feed is served as `application/xml`,
+    `application/rss+xml` or `application/atom+xml`, so a fetch that accepts
+    only `text/html` cannot read a feed at all — and the subscription list, the
+    primary input of the service, is built on feeds.
+
+    The body is returned as text; `feedreader` parses it and rejects a body
+    that is not a feed.
+    """
+    return _fetch(
+        url,
+        max_bytes,
+        timeout,
+        _looks_like_feed,
+        "a feed",
+        client=client,
+    )

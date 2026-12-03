@@ -48,6 +48,23 @@ def build_prefix(slug: str, role: str) -> str:
     return f"[web {slug} {role}]"
 
 
-def content_for(slug: str, role: str, text: str) -> str:
-    """Build the full memory content: the prefix followed by the text."""
-    return f"{build_prefix(slug, role)} {text}"
+def content_for(slug: str, role: str, text: str, url: str | None = None) -> str:
+    """Build the full memory content: the prefix, the text, and the source URL.
+
+    The URL goes in the content so that a reader — human or agent — can find
+    the original article without looking at the concepts. The concepts carry
+    it as well, as `source:<url>`, which is what a search over the corpus
+    uses.
+
+    An earlier design kept the URL out of the content: it is identical text
+    shared by every key point of the article, so it pushed the sibling points'
+    similarity up and agentmemory superseded them against each other. That was
+    measured against points of about 150 characters, where the URL was a third
+    of the text. The points are now 800-1500 characters and the URL is a single
+    token to agentmemory's tokeniser, so it cannot dominate the comparison.
+    `test_the_url_does_not_dominate_the_similarity_score` asserts that.
+    """
+    content = f"{build_prefix(slug, role)} {text}"
+    if url:
+        content = f"{content} 原文: {url}"
+    return content
