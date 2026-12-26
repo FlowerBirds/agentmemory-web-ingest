@@ -32,7 +32,8 @@ feedreader -> fetcher -> extractor -> distiller -> dedupgate -> writer -> agentm
 | `feedreader` | Fetch and parse RSS/Atom into feed entries |
 | `fetcher` | HTTP GET a URL; `fetch_html` for articles (HTML), `fetch_feed` for subscriptions (XML); enforces timeout, size cap, content type |
 | `extractor` | HTML to clean main text, title and canonical URL (`trafilatura`) |
-| `distiller` | Main text to a summary, N key points and the technology stack, via an OpenAI-compatible LLM |
+| `chunker` | Split the main text into memory-sized chunks, locally and with no LLM (chunk mode) |
+| `distiller` | Main text to a summary, N key points and the technology stack, via an OpenAI-compatible LLM (llm mode) |
 | `dedupgate` | Pure, dependency-free: drops key points too similar to a sibling |
 | `jaccard` | Faithful port of agentmemory's `jaccardSimilarity`, including the CJK-bigram path |
 | `writer` | Writes memories over MCP (`add_memory`) |
@@ -280,6 +281,8 @@ The required settings are:
 | `LLM_API_KEY` | Key for the distillation LLM |
 | `LLM_MODEL` | Model id for the distillation LLM |
 | `LLM_REASONING_SPLIT` | Ask the gateway to move a reasoning model's thinking out of the content (default `true`) |
+| `WEB_INGEST_DISTILL_MODE` | `chunk` (default, no LLM) or `llm` (distil with the LLM) |
+| `WEB_INGEST_CHUNK_CHARS` | Target maximum characters per chunk in chunk mode (default `1200`) |
 | `WEB_INGEST_WEB_TOKEN` | Token that guards the web page (required for the page) |
 | `WEB_INGEST_FEEDS` | Comma-separated feed URLs, or a path to a JSON file of feed descriptors |
 
@@ -291,6 +294,19 @@ which keeps the answer as clean JSON. A gateway that does not know the flag
 ignores it, and the `<think>` block is stripped from the response in that case —
 so the service works either way. Set `LLM_REASONING_SPLIT=false` to leave the
 thinking where it is.
+
+### Distillation mode
+
+`WEB_INGEST_DISTILL_MODE` chooses how an extracted article becomes memories:
+
+| Mode | What happens | LLM |
+|---|---|---|
+| `chunk` (default) | The main text is split into chunks of about `WEB_INGEST_CHUNK_CHARS` characters and each chunk is written as a memory (`[web <slug> pt<n>]`). The dedup gate still runs; `min_points`/`max_points` and the relevance filter do not apply. | none |
+| `llm` | The text is sent to the LLM, which returns one summary plus 2-5 key points, topics, the technology stack and a relevance judgement. | required |
+
+Chunk mode costs nothing and keeps the article's full text, but without the
+relevance filter and without the `concepts` technology tags. The `LLM_*`
+settings are only required when the mode is `llm`.
 
 ### What a memory carries
 

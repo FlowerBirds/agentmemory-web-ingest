@@ -183,6 +183,16 @@ def _describe(settings: Settings) -> list[tuple[str, str, str]]:
             str(settings.max_points),
             origin("WEB_INGEST_MAX_POINTS"),
         ),
+        (
+            "WEB_INGEST_DISTILL_MODE",
+            settings.distill_mode,
+            origin("WEB_INGEST_DISTILL_MODE"),
+        ),
+        (
+            "WEB_INGEST_CHUNK_CHARS",
+            str(settings.chunk_chars),
+            origin("WEB_INGEST_CHUNK_CHARS"),
+        ),
         ("WEB_INGEST_STATE_DIR", settings.state_dir, origin("WEB_INGEST_STATE_DIR")),
         ("WEB_INGEST_STATE_DB", settings.state_db, origin("WEB_INGEST_STATE_DB")),
         ("WEB_INGEST_WEB_HOST", settings.web_host, origin("WEB_INGEST_WEB_HOST")),

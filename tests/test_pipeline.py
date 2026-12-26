@@ -67,6 +67,7 @@ def settings():
         dedup_threshold=0.7,
         min_points=1,
         max_points=8,
+        distill_mode="llm",
     )
 
 
@@ -328,3 +329,116 @@ def test_a_failure_never_raises(settings):
 
     assert report.status == "failed"
     assert report.error == "boom"
+
+
+# -- chunk mode ---------------------------------------------------------
+
+
+class ChunkFake(FakePipeline):
+    """Chunk mode never calls the LLM; the fake fails loudly if it does."""
+
+    def __init__(self, text):
+        super().__init__()
+        self.text = text
+
+    def extract(self, html, url):
+        class Extracted:
+            title = "The Title"
+            canonical_url = url
+
+        extracted = Extracted()
+        extracted.text = self.text
+        return extracted
+
+    def distil(self, text):
+        raise AssertionError("chunk mode must not call the LLM")
+
+
+def chunk_settings(settings, **overrides):
+    from dataclasses import replace
+
+    return replace(settings, distill_mode="chunk", **overrides)
+
+
+def test_chunk_mode_writes_every_chunk_without_calling_the_llm(settings):
+    text = "first paragraph " * 6 + "\n\n" + "second paragraph " * 6
+    fake = ChunkFake(text)
+
+    report = ingest_url(
+        "https://example.com/post",
+        chunk_settings(settings, chunk_chars=120),
+        fake,
+    )
+
+    assert report.status == "ok"
+    assert report.points_written == 2
+    assert report.summary_written is False
+    assert len(report.memory_ids) == 2
+    assert "first paragraph" in fake.written[0][0]
+    assert "second paragraph" in fake.written[1][0]
+
+
+def test_chunk_memories_carry_the_prefix_url_and_concepts(settings):
+    fake = ChunkFake("some body text " * 20)
+
+    ingest_url("https://example.com/post", chunk_settings(settings), fake)
+
+    content, memory_type, concepts = fake.written[0]
+    assert content.startswith("[web the-title pt1] ")
+    assert "https://example.com/post" in content
+    assert "source:https://example.com/post" in concepts
+    assert "kind:point" in concepts
+    assert memory_type == "fact"
+
+
+def test_chunk_mode_drops_duplicate_chunks(settings):
+    block = "the very same sentence repeats here. " * 10
+    fake = ChunkFake(block.strip() + "\n\n" + block.strip())
+
+    report = ingest_url(
+        "https://example.com/post",
+        chunk_settings(settings, chunk_chars=len(block.strip())),
+        fake,
+    )
+
+    assert report.points_written == 1
+    assert report.points_dropped == 1
+
+
+def test_chunk_mode_does_not_apply_the_point_cap(settings):
+    """The point of chunk mode is the whole text, so max_points is not a cap."""
+    paragraphs = [
+        f"seg{i} unique{i}x distinct{i}y content{i}z" for i in range(8)
+    ]
+    fake = ChunkFake("\n\n".join(paragraphs))
+
+    report = ingest_url(
+        "https://example.com/post",
+        chunk_settings(settings, chunk_chars=40, max_points=2),
+        fake,
+    )
+
+    assert report.points_written == 8
+
+
+def test_chunk_mode_does_not_require_min_points(settings):
+    fake = ChunkFake("one short article body")
+
+    report = ingest_url(
+        "https://example.com/post",
+        chunk_settings(settings, min_points=2),
+        fake,
+    )
+
+    assert report.status == "ok"
+    assert report.points_written == 1
+
+
+def test_chunk_mode_fails_when_no_chunk_survives(settings):
+    fake = ChunkFake("   ")
+
+    report = ingest_url("https://example.com/post", chunk_settings(settings), fake)
+
+    assert report.status == "failed"
+    assert report.error
+    assert report.memory_ids == []

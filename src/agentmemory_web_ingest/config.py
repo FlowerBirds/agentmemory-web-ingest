@@ -18,6 +18,9 @@ DEFAULT_AGENTMEMORY_PROJECT = "web-knowledge"
 DEFAULT_DEDUP_THRESHOLD = 0.7
 DEFAULT_MIN_POINTS = 2
 DEFAULT_MAX_POINTS = 5
+DEFAULT_DISTILL_MODE = "chunk"
+DISTILL_MODES = ("chunk", "llm")
+DEFAULT_CHUNK_CHARS = 1200
 DEFAULT_MIN_TEXT_CHARS = 500
 DEFAULT_MAX_HTML_BYTES = 5242880
 DEFAULT_FETCH_TIMEOUT = 30
@@ -56,6 +59,8 @@ ENV_BY_KEY: dict[str, dict[str, str]] = {
         "dedup_threshold": "WEB_INGEST_DEDUP_THRESHOLD",
         "min_points": "WEB_INGEST_MIN_POINTS",
         "max_points": "WEB_INGEST_MAX_POINTS",
+        "distill_mode": "WEB_INGEST_DISTILL_MODE",
+        "chunk_chars": "WEB_INGEST_CHUNK_CHARS",
         "min_text_chars": "WEB_INGEST_MIN_TEXT_CHARS",
         "max_html_bytes": "WEB_INGEST_MAX_HTML_BYTES",
         "fetch_timeout": "WEB_INGEST_FETCH_TIMEOUT",
@@ -112,6 +117,11 @@ class Settings:
     dedup_threshold: float = DEFAULT_DEDUP_THRESHOLD
     min_points: int = DEFAULT_MIN_POINTS
     max_points: int = DEFAULT_MAX_POINTS
+    # How a fetched article becomes memories: "chunk" splits the extracted
+    # main text locally with no LLM call, "llm" distils it into a summary and
+    # key points. Chunk is the default because it costs nothing.
+    distill_mode: str = DEFAULT_DISTILL_MODE
+    chunk_chars: int = DEFAULT_CHUNK_CHARS
     min_text_chars: int = DEFAULT_MIN_TEXT_CHARS
     max_html_bytes: int = DEFAULT_MAX_HTML_BYTES
     fetch_timeout: int = DEFAULT_FETCH_TIMEOUT
@@ -402,13 +412,27 @@ def _load(require_llm: bool, environ: dict[str, str] | None = None) -> Settings:
             "AGENTMEMORY_SECRET: is required (or set AGENTMEMORY_SECRET_FILE)"
         )
 
+    distill_mode = get_str("ingest", "distill_mode", DEFAULT_DISTILL_MODE).strip().lower()
+    if distill_mode not in DISTILL_MODES:
+        errors.append(
+            f"WEB_INGEST_DISTILL_MODE: {distill_mode!r} must be one of "
+            f"{', '.join(DISTILL_MODES)}"
+        )
+        distill_mode = DEFAULT_DISTILL_MODE
+
+    chunk_chars = get_int("ingest", "chunk_chars", DEFAULT_CHUNK_CHARS)
+    if chunk_chars <= 0:
+        errors.append(f"WEB_INGEST_CHUNK_CHARS: {chunk_chars} must be > 0")
+
+    # The LLM is only needed in llm mode. In chunk mode the article is split
+    # locally, so a deployment with no LLM configured still works.
     llm_base_url = get_str("llm", "base_url", "")
-    if not llm_base_url and require_llm:
+    if not llm_base_url and require_llm and distill_mode == "llm":
         errors.append("LLM_BASE_URL: is required")
     llm_model = get_str("llm", "model", "")
-    if not llm_model and require_llm:
+    if not llm_model and require_llm and distill_mode == "llm":
         errors.append("LLM_MODEL: is required")
-    if llm_api_key is None and require_llm:
+    if llm_api_key is None and require_llm and distill_mode == "llm":
         errors.append("LLM_API_KEY: is required (or set LLM_API_KEY_FILE)")
 
     feeds_value = get("ingest", "feeds", [])
@@ -515,6 +539,8 @@ def _load(require_llm: bool, environ: dict[str, str] | None = None) -> Settings:
         dedup_threshold=dedup_threshold,
         min_points=min_points,
         max_points=max_points,
+        distill_mode=distill_mode,
+        chunk_chars=chunk_chars,
         min_text_chars=min_text_chars,
         max_html_bytes=max_html_bytes,
         fetch_timeout=fetch_timeout,

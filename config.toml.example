@@ -106,6 +106,19 @@ feeds = [
 # 提示词要求模型产出 2-5 条，每条 800-1500 字符，所以这个值一般不用改。
 # max_points = 5
 
+# 文章如何变成记忆，取值 chunk 或 llm，默认 chunk。
+#   chunk —— 不调 LLM：把抽出的正文按段落/句子切成约 chunk_chars 字符的块，
+#            每块写成一条记忆（标题为 pt<n>，concepts 只带 source/kind）。
+#            成本为零，适合只想把正文存进 agentmemory 的场景。
+#            此模式下不套用 min_points / max_points（正文要存全，不截断），
+#            也不做「是否软件相关」过滤。
+#   llm   —— 调 LLM 蒸馏成 1 条 summary + 2-5 条要点，带 topics/concepts
+#            技术栈标签与相关性过滤。此模式下 LLM_* 必填。
+# distill_mode = "chunk"
+
+# chunk 模式下每块的目标最大字符数。默认 1200
+# chunk_chars = 1200
+
 # 正文抽取后的最少字符数，太短视为低价值跳过。默认 500
 # min_text_chars = 500
 

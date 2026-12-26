@@ -12,6 +12,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
+from agentmemory_web_ingest.chunker import chunk_text
 from agentmemory_web_ingest.config import Settings
 from agentmemory_web_ingest.dedupgate import filter_points
 from agentmemory_web_ingest.prefix import content_for, topic_slug
@@ -87,6 +88,74 @@ def _concepts(
     return [*merged, f"source:{canonical_url}", f"kind:{kind}"]
 
 
+def _write_chunks(
+    url: str,
+    extracted: Any,
+    slug: str,
+    settings: Settings,
+    pipeline: Pipeline,
+    report: IngestReport,
+) -> IngestReport:
+    """Write the extracted main text as chunks, without calling the LLM.
+
+    Each chunk is a memory of the same shape the LLM path produces —
+    `[web <slug> pt<n>] <text> 原文: <url>` — carrying `source:<url>` and
+    `kind:point` in its concepts. The dedup gate still runs, so two chunks
+    that would supersede each other inside agentmemory are not both written.
+
+    The article's full text is the point of this path, so the chunk count is
+    not capped at max_points and the min_points floor does not apply: an
+    article that yields one chunk is still written, and only an article whose
+    every chunk collapses is failed.
+    """
+    chunks = chunk_text(extracted.text, max_chars=settings.chunk_chars)
+    kept, dropped = filter_points(chunks, settings.dedup_threshold)
+    report.points_dropped = len(dropped)
+
+    logger.info(
+        "chunked: url=%s title=%r chunks=%d kept=%d dropped=%d",
+        url,
+        extracted.title,
+        len(chunks),
+        len(kept),
+        len(dropped),
+    )
+
+    if not kept:
+        report.status = "failed"
+        report.error = "no distinct chunks survived deduplication"
+        logger.error("the article was skipped: url=%s kept=0", url)
+        return report
+
+    try:
+        for index, chunk in enumerate(kept, start=1):
+            memory_id = pipeline.write(
+                content_for(slug, f"pt{index}", chunk, extracted.canonical_url),
+                "fact",
+                _concepts([], [], extracted.canonical_url, "point"),
+            )
+            report.memory_ids.append(memory_id)
+            report.points_written += 1
+    except Exception as exc:  # noqa: BLE001 — a partial set is not written back
+        report.status = "failed"
+        report.error = str(exc)
+        logger.error(
+            "the write failed: url=%s written=%d error=%s",
+            url,
+            len(report.memory_ids),
+            exc,
+        )
+        return report
+
+    logger.info(
+        "written: url=%s memories=%d chunks=%d",
+        url,
+        len(report.memory_ids),
+        report.points_written,
+    )
+    return report
+
+
 def ingest_url(url: str, settings: Settings, pipeline: Pipeline) -> IngestReport:
     """Ingest one article. Never raises; failures are reported."""
     report = IngestReport(url=url)
@@ -94,7 +163,6 @@ def ingest_url(url: str, settings: Settings, pipeline: Pipeline) -> IngestReport
     try:
         html = pipeline.fetch(url)
         extracted = pipeline.extract(html, url)
-        distillation = pipeline.distil(extracted.text)
     except Exception as exc:  # noqa: BLE001 — the report is the contract
         report.status = "failed"
         report.error = str(exc)
@@ -105,6 +173,17 @@ def ingest_url(url: str, settings: Settings, pipeline: Pipeline) -> IngestReport
     report.content_hash = hashlib.sha256(extracted.text.encode("utf-8")).hexdigest()
     slug = topic_slug(extracted.title)
     report.slug = slug
+
+    if settings.distill_mode == "chunk":
+        return _write_chunks(url, extracted, slug, settings, pipeline, report)
+
+    try:
+        distillation = pipeline.distil(extracted.text)
+    except Exception as exc:  # noqa: BLE001 — the report is the contract
+        report.status = "failed"
+        report.error = str(exc)
+        logger.error("the ingestion failed at the distil stage: url=%s error=%s", url, exc)
+        return report
 
     # The article was read and understood, and it is not about software. The
     # corpus exists to serve a coding agent, so an entry about the author's

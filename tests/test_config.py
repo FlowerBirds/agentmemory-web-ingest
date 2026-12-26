@@ -272,6 +272,7 @@ def test_a_non_boolean_reasoning_split_is_rejected(monkeypatch):
 
 def test_missing_llm_settings_are_reported_together(monkeypatch):
     monkeypatch.setenv("AGENTMEMORY_SECRET", "s")
+    monkeypatch.setenv("WEB_INGEST_DISTILL_MODE", "llm")
 
     with pytest.raises(ConfigError) as excinfo:
         load_settings()
@@ -280,6 +281,72 @@ def test_missing_llm_settings_are_reported_together(monkeypatch):
     assert "LLM_BASE_URL" in message
     assert "LLM_API_KEY" in message
     assert "LLM_MODEL" in message
+
+
+def test_chunk_mode_is_the_default(monkeypatch):
+    monkeypatch.setenv("AGENTMEMORY_SECRET", "s")
+
+    settings = load_settings()
+
+    assert settings.distill_mode == "chunk"
+    assert settings.chunk_chars == 1200
+
+
+def test_chunk_mode_does_not_require_llm_settings(monkeypatch):
+    """Chunk mode splits locally, so a deployment with no LLM still runs."""
+    monkeypatch.setenv("AGENTMEMORY_SECRET", "s")
+
+    settings = load_settings()
+
+    assert settings.llm_base_url == ""
+    assert settings.llm_model == ""
+
+
+def test_distill_mode_can_be_set_by_environment(monkeypatch):
+    monkeypatch.setenv("AGENTMEMORY_SECRET", "s")
+    monkeypatch.setenv("LLM_BASE_URL", "https://api.example.com/v1")
+    monkeypatch.setenv("LLM_API_KEY", "k")
+    monkeypatch.setenv("LLM_MODEL", "m")
+    monkeypatch.setenv("WEB_INGEST_DISTILL_MODE", "llm")
+
+    assert load_settings().distill_mode == "llm"
+
+
+def test_distill_mode_can_be_set_in_the_file(tmp_path, monkeypatch):
+    path = write_config(
+        tmp_path,
+        """
+[ingest]
+distill_mode = "llm"
+chunk_chars = 800
+""",
+    )
+    monkeypatch.setenv("WEB_INGEST_CONFIG", path)
+    monkeypatch.setenv("AGENTMEMORY_SECRET", "s")
+    monkeypatch.setenv("LLM_BASE_URL", "https://api.example.com/v1")
+    monkeypatch.setenv("LLM_API_KEY", "k")
+    monkeypatch.setenv("LLM_MODEL", "m")
+
+    settings = load_settings()
+
+    assert settings.distill_mode == "llm"
+    assert settings.chunk_chars == 800
+
+
+def test_an_unknown_distill_mode_is_rejected(monkeypatch):
+    monkeypatch.setenv("AGENTMEMORY_SECRET", "s")
+    monkeypatch.setenv("WEB_INGEST_DISTILL_MODE", "summary")
+
+    with pytest.raises(ConfigError, match="DISTILL_MODE"):
+        load_settings()
+
+
+def test_a_non_positive_chunk_chars_is_rejected(monkeypatch):
+    monkeypatch.setenv("AGENTMEMORY_SECRET", "s")
+    monkeypatch.setenv("WEB_INGEST_CHUNK_CHARS", "0")
+
+    with pytest.raises(ConfigError, match="CHUNK_CHARS"):
+        load_settings()
 
 
 def test_dedup_threshold_out_of_range_is_rejected(monkeypatch):
